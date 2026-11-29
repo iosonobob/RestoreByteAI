@@ -1311,6 +1311,157 @@ def fix_interval_dc(rgb, mcu_h=16, damage_mask=None, rows_per_interval=1, use_ro
     if off is None: return rgb                      # ← no-op: foto sane intatte
     return cv2.cvtColor(np.clip(lab - off, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
 
+def fix_head_dc_drift(im: Image.Image, bad, structural_mask, params: dict,
+                      rows_per_interval: int = 1):
+    """Rescue or quarantine resynced restart-interval segments.
+
+    A corrupted DC coefficient right after a restart marker shifts the DC
+    prediction for the rest of that interval: the segment decodes exactly one
+    MCU row tall (the RST reset contains the damage) with wrong brightness.
+    Two distinct sub-cases, measured on the 3 real damaged files:
+
+      - SHIFTED REAL CONTENT: the AC texture continues from the row above
+        (vertical-profile correlation >= 0.75) but sits at a constant offset
+        (e.g. interval 35 of IMG_3325: +141 luma flat band). Fix: subtract the
+        offset -> real texture is recovered for free.
+
+      - DC GARBAGE: bit flips also destroyed the ACs; the segment texture does
+        NOT continue from above (correlation < 0.75) and its brightness is
+        inconsistent with BOTH neighbors with the SAME sign (e.g. interval 113:
+        -110/-113, correlation 0.51, visibly noise). Fix: mask the segment so
+        LaMa re-synthesizes it from the surrounding scene.
+
+    A segment is acted on only with converging evidence: it belongs to a
+    bitstream-repaired interval (bad list, keep > 0), its median luma offset
+    vs the row above is >= 35 AND vs the row below is >= 25 with the same
+    sign (a genuine scene edge matches one neighbor, so the signs differ),
+    and the offset is uniform (>= 50% of valid columns within 3*MAD).
+    Intervals are re-evaluated in a fixed-point loop (max 3 passes) so that
+    runs of consecutive damaged intervals are resolved once a neighbor is
+    corrected; corrections are idempotent (corrected segments measure ~0).
+    """
+    if cv2 is None or not bad or rows_per_interval != 1:
+        return im, [], None
+    rgb = np.asarray(im.convert("RGB"))
+    H, W = rgb.shape[:2]
+    if structural_mask is not None and structural_mask.shape[:2] != (H, W):
+        structural_mask = None
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    mcu_w = 8 * params.get("hmax", 2)
+    mcu_h = 8 * params.get("vmax", 2)
+    badmap = {k: (n_mcu, keep, end) for k, n_mcu, keep, end in bad}
+    extra_mask = np.zeros((H, W), np.uint8)
+    corrected_bands = set()
+    log = []
+
+    def _corr(a, b):
+        a = a - a.mean(); b = b - b.mean()
+        na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+        return float(np.dot(a, b) / (na * nb)) if na > 1e-6 and nb > 1e-6 else 0.0
+
+    def _usable(j):
+        """An interval is a usable reference if it is intact or resynced with
+        kept head content; only fully-placeholdered intervals are skipped."""
+        info = badmap.get(j)
+        return info is None or info[1] > 0
+
+    def _ref_rows(y_first, upward):
+        """Walk over fully-placeholdered intervals (synthetic DC ramps, not
+        scene content) to find usable reference rows."""
+        if upward:
+            r1, r2 = y_first - mcu_h, y_first
+            while r1 >= 0 and not _usable(r1 // mcu_h):
+                r2, r1 = r1, r1 - mcu_h
+            return (r1, r2) if r1 >= 0 else None
+        r1, r2 = y_first, y_first + mcu_h
+        while r2 <= H and not _usable(r1 // mcu_h):
+            r1, r2 = r2, r2 + mcu_h
+        return (r1, r2) if r2 <= H else None
+
+    # Fixed-point iteration: in a run of consecutive damaged intervals the
+    # neighbors are unreliable references until they are corrected.
+    acted = set()
+    for _pass in range(3):
+        changed = False
+        for k in sorted(badmap):
+            n_mcu_t, keep, end = badmap[k]
+            if keep <= 0:
+                continue
+            y1, y2 = k * mcu_h, min(H, (k + 1) * mcu_h)
+            if y1 - mcu_h < 0 or y2 + mcu_h > H:
+                continue
+            up_ref = _ref_rows(y1, True)
+            dn_ref = _ref_rows(y2, False)
+            if up_ref is None or dn_ref is None:
+                continue
+            ry1, ry2 = up_ref
+            dy1, dy2 = dn_ref
+            segs = []
+            if keep > 0: segs.append((0, keep * mcu_w))
+            if end < n_mcu_t: segs.append((end * mcu_w, W))
+            for (x1, x2) in segs:
+                if x2 - x1 < 2 * mcu_w:
+                    continue
+                vm = np.ones(W, bool)
+                if structural_mask is not None:
+                    vm = ((structural_mask[ry1:ry2].max(axis=0) == 0)
+                          & (structural_mask[y1:y2].max(axis=0) == 0)
+                          & (structural_mask[dy1:dy2].max(axis=0) == 0))
+                vm[:x1] = False; vm[x2:] = False
+                if vm.sum() < 32:
+                    continue
+                curL = lab[y1:y2, :, 0][:, vm]
+                dUp = curL - lab[ry1:ry2, :, 0][:, vm]
+                dDn = curL - lab[dy1:dy2, :, 0][:, vm]
+                oU = float(np.median(dUp)); oD = float(np.median(dDn))
+                mad = float(np.median(np.abs(dUp - oU)) * 1.4826)
+                agree = float((np.abs(dUp - oU) <= max(8.0, 3.0 * mad)).mean())
+                if abs(oU) < 35.0 or abs(oD) < 25.0 or (oU > 0) != (oD > 0) or agree < 0.5:
+                    continue
+                if (k, x1) in acted:
+                    continue
+                c_up = _corr(curL.mean(axis=1), lab[ry1:ry2, :, 0][:, vm].mean(axis=1))
+                seg_desc = f"interval {k} mcus[{x1 // mcu_w}:{x2 // mcu_w}]"
+                if c_up >= 0.75:
+                    # shifted real content: subtract the offset, keep the texture
+                    sL = float(np.clip(0.5 * (oU + oD), -255.0, 255.0))
+                    for ch in range(3):
+                        region = lab[y1:y2, :, ch]
+                        if ch == 0:
+                            off = sL
+                        else:
+                            off = float(np.median(region[:, vm] - lab[ry1:ry2, :, ch][:, vm]))
+                            off = float(np.clip(off, -60.0, 60.0))
+                        region[:, vm] -= off
+                    log.append(f"head DC drift: {seg_desc} shift {sL:+.0f} corrected "
+                               f"(corr {c_up:.2f}, up {oU:+.0f} / down {oD:+.0f})")
+                else:
+                    # texture does not continue: DC garbage -> mask for LaMa
+                    extra_mask[y1:y2, x1:x2] = 255
+                    log.append(f"head DC garbage: {seg_desc} masked for AI "
+                               f"(corr {c_up:.2f}, up {oU:+.0f} / down {oD:+.0f})")
+                acted.add((k, x1))
+                if c_up >= 0.75:
+                    corrected_bands.add((y1, y2))
+                changed = True
+        if not changed:
+            break
+    if not log:
+        return im, log, None
+    # Paste only the corrected bands back into the original RGB: a full-image
+    # LAB round-trip would shift every pixel by +/-1.
+    out = rgb.copy()
+    for (y1b, y2b) in sorted(corrected_bands):
+        out[y1b:y2b] = cv2.cvtColor(np.clip(lab[y1b:y2b], 0, 255).astype(np.uint8),
+                                    cv2.COLOR_LAB2RGB)
+    fixed = Image.fromarray(out)
+    for key in ("exif", "icc_profile"):
+        try:
+            if im.info.get(key): fixed.info[key] = im.info[key]
+        except Exception:
+            pass
+    return fixed, log, (extra_mask if extra_mask.any() else None)
+
 def mask_thin_row_glitches(rgb: np.ndarray, thr: int = 14, min_len: int = 40) -> np.ndarray:
     return mask_row_bands(rgb, thr=thr)
 
@@ -1669,6 +1820,8 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
     structural_mask = None
     mcu_grid = 16
     rows_per_interval = 1
+    params = None
+    bad = []
     
     if opts.repair_binary:
         try:
@@ -1727,6 +1880,19 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
 
     structural_any = structural_mask is not None and structural_mask.any()
     evidence = structural_any or data != original or status != "ok" or opts.force_repair
+
+    # Fix8: a corrupted DC coefficient after a restart marker shifts the whole
+    # resynced segment by a constant. Shifted-real segments are corrected;
+    # garbage segments are masked so LaMa re-synthesizes them. Runs BEFORE mask
+    # computation so detection and LaMa see consistent tones.
+    if bad and params is not None and structural_any and image is not None:
+        try:
+            image, dc_log, extra_m = fix_head_dc_drift(image, bad, structural_mask, params, rows_per_interval)
+            notes.extend(dc_log)
+            if extra_m is not None:
+                structural_mask = np.maximum(structural_mask, extra_m)
+        except Exception as e:
+            details.append(f"head DC correction failed: {e}")
 
     if opts.reconstruct and cv2 is not None and image is not None:
         rec = reconstruct_pixels(image, structural_mask, lambda frac, msg: rep(0.3 + 0.6 * frac, msg), 
