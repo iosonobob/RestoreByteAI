@@ -1,133 +1,133 @@
-﻿# RiparaFoto 
+﻿# RestoreByteAI
 
-Software open-source per il ripristino avanzato e la ricostruzione intelligente di fotografie danneggiate, corrotte o incomplete.
+Open-source software for advanced recovery and intelligent reconstruction of damaged, corrupted, or incomplete photographs.
 
-Combina l'analisi strutturale a basso livello del binario JPEG/PNG con modelli di intelligenza artificiale per l'inpainting globale (**LaMa**) e il restauro dei volti (**GFPGAN**).
-
----
-
-## Caratteristiche principali
-
-- 🛠️ **Riparazione del binario JPEG e PNG**: Correzione di header troncati, mancanti (SOI/EOI) o danneggiati, allineamento MCU e riparazione dell'entropia di scansione.
-- 🧠 **Inpainting Globale LaMa (Large Mask)**: Ricostruzione in single-pass a contesto intero delle aree mancanti o corrotte, senza cuciture e senza artefatti di blocco.
-- 👤 **Miglioramento Volti con GFPGAN**: Ripristino dei dettagli del viso tramite warping affine e landmark nativi (applicato selettivamente ai volti danneggiati).
-- 🔍 **Rilevamento Automatico dei Difetti**: Individuazione precisa di aree piatte, buchi grigi/neri tipici di decoder corrotti, glitch cromatici e righe duplicate, con zero falsi positivi su foto sane.
-- 🎨 **Interfaccia Grafica (GUI Tkinter)**: Facile da usare per elaborare singole immagini o intere cartelle con barra di avanzamento e anteprima esiti.
-- ⚡ **Accelerazione GPU (NVIDIA CUDA)**: Riconoscimento ed esecuzione automatica su GPU NVIDIA compatibili o fallback su CPU / OpenCV.
-- 💻 **Interfaccia CLI da Terminale**: Supporta elaborazioni batch, ricorsive e script automatizzati.
+It combines low-level JPEG/PNG binary structural analysis with deep learning models for global inpainting (**LaMa**) and selective face restoration (**GFPGAN**).
 
 ---
 
-## Pipeline di elaborazione
+## Key Features
 
-Il programma elabora ogni immagine attraverso tre fasi sequenziali, dal livello più "fisico" (i byte) a quello più "visivo" (i pixel).
+- 🛠️ **JPEG & PNG Binary Repair**: Fixes truncated, missing (SOI/EOI), or corrupted headers, aligns MCUs, resynchronizes restart intervals, and repairs Huffman scan entropy.
+- 🧠 **LaMa Hybrid Inpainting**: Single-pass and tiled context-aware reconstruction of missing or corrupted regions, seamlessly blending local high-frequency detail with global structure.
+- 👤 **Selective Face Restoration (GFPGAN)**: Restores facial details via affine warping and native landmarks, applied selectively only to faces intersecting damaged regions.
+- 🔍 **Automatic Defect Detection**: Accurate detection of flat decoder fills (gray/black), neon desync glitches, anomalous MCU blocks, and horizontal row bands with strict safeguards on healthy images.
+- 🎨 **Graphical User Interface (Tkinter GUI)**: Easy-to-use desktop interface to process individual photos or entire folders with progress tracking and status previews.
+- ⚡ **GPU Acceleration (NVIDIA CUDA)**: Automatic detection and execution on compatible NVIDIA GPUs, with seamless fallback to CPU or OpenCV.
+- 💻 **Command-Line Interface (CLI)**: Supports batch processing, recursive folder scanning, and automated workflows.
+
+---
+
+## Processing Pipeline
+
+Each image goes through three sequential stages, from the lowest "physical" level (raw bytes) to the visual level (pixels).
 
 ```mermaid
 graph TD
-    A[File Danneggiato] --> B{1. Riparazione Binaria}
-    B -->|Struttura OK| C[Analisi Strutturale]
-    B -->|Riparato| C
-    C --> D{2. Analisi Visiva}
-    D -->|Nessun Danno| E[Salva Copia Integra]
-    D -->|Danni Rilevati| F[3. Ricostruzione AI]
+    A[Damaged File] --> B{1. Binary Repair}
+    B -->|Structure OK| C[Structural Analysis]
+    B -->|Repaired| C
+    C --> D{2. Visual Analysis}
+    D -->|No Damage| E[Save Intact Copy]
+    D -->|Damage Detected| F[3. AI Reconstruction]
     F -->|Inpainting| G[LaMa / OpenCV]
-    F -->|Volti| H[GFPGAN]
-    G --> I[Salvataggio Finale]
+    F -->|Faces| H[GFPGAN]
+    G --> I[Final Output]
     H --> I
 ```
 
-### 🔧 Fase 1: Riparazione del Binario (Struttura del File)
+### 🔧 Stage 1: Binary Repair (File Structure)
 
-Prima di analizzare i pixel, il programma ripara il file come sequenza di byte.
+Before analyzing pixels, the tool repairs the file at the byte-stream level:
 
-- **Analisi dei Marcatori**: Riconosce e ripristina l'intestazione (SOI) e la fine (EOI) del JPEG.
-- **Decodifica Huffman**: Scansiona i blocchi MCU. Se trova un errore di decodifica (es. un bit corrotto), taglia i dati in quel punto esatto per evitare che il decoder generi "rumore" a caso.
-- **Recupero da Troncamento**: Se il file è incompleto, reinserisce i blocchi di chiusura per salvare tutta la parte sana dell'immagine.
+- **Marker Analysis**: Detects and restores JPEG headers (SOI) and end-of-image markers (EOI).
+- **Huffman Decoding & Resynchronization**: Scans MCU blocks across restart intervals. When a bitstream error occurs, it truncates or resynchronizes the stream to avoid decoder noise propagation and interpolates missing DC/AC blocks.
+- **Truncation Recovery**: Rebuilds closing markers on incomplete files to preserve all healthy image data.
 
-### 🔍 Fase 2: Analisi Visiva (Ricerca dei Danni)
+### 🔍 Stage 2: Visual Analysis (Defect Detection)
 
-Una volta che il file è strutturalmente valido, il programma cerca i danni nei pixel.
+Once the file is structurally valid, the pipeline inspects pixel-level anomalies:
 
-- **Rilevamento della Varianza**: Cerca aree perfettamente piatte (varianza vicina a zero) che hanno i colori tipici degli errori di compressione (Grigio 128, Nero puro, o "glitch" Neon).
-- **Creazione della Maschera**: Genera una mappa (maschera) in cui i pixel bianchi indicano esattamente all'AI dove sono i buchi da riempire, preservando il resto della foto.
+- **Variance & Anomaly Detection**: Identifies zero-variance decoder fills (pure black, 128-gray), neon desync spikes, anomalous YCrCb MCU blocks, and horizontal row bands.
+- **Mask Generation**: Builds a precise binary damage mask so AI models only reconstruct corrupted regions while leaving healthy pixels untouched.
 
-### 🤖 Fase 3: Ricostruzione AI (Inpainting & Volti)
+### 🤖 Stage 3: AI Reconstruction (Inpainting & Faces)
 
-La maschera viene passata a due modelli di Deep Learning per riempire le zone mancanti in modo intelligente.
+The damage mask drives two deep learning models to restore missing regions:
 
-- **LaMa**: Analizza il contesto circostante (muri, cielo, strada) e riempie i buchi in modo coerente, senza sfocare.
-- **GFPGAN**: Se la maschera tocca un volto umano, un modello dedicato ripristina occhi, naso e bocca in modo realistico.
-- **Blending (Fusione)**: L'immagine originale e quella ricostruita vengono fuse con una sfumatura per nascondere i bordi della riparazione.
-
----
-
-## Requisiti di sistema
-
-- **Python**: 3.10 o superiore
-- **OS**: Windows, Linux o macOS
-- **GPU consigliata**: NVIDIA compatibile con CUDA (almeno 4-6 GB VRAM) per velocizzare i modelli AI (può funzionare anche su CPU o con fallback OpenCV).
+- **LaMa**: Analyzes surrounding scene context (walls, sky, clothing, background) to synthesize coherent textures without blurring.
+- **GFPGAN**: When the damage mask intersects a human face, restores eyes, nose, and mouth realistically while preserving undamaged facial areas.
+- **Distance-Transform Blending**: Blends reconstructed regions smoothly back into the original image with inward feathering.
 
 ---
 
-## Installazione
+## System Requirements
 
-1. **Clona il repository**:
+- **Python**: 3.10 or higher
+- **OS**: Windows, Linux, or macOS
+- **Recommended GPU**: NVIDIA CUDA-compatible GPU (4–6 GB VRAM or more) for fast AI inference (also runs on CPU or OpenCV fallback).
+
+---
+
+## Installation
+
+1. **Clone the repository**:
    ```bash
-   git clone https://github.com/iosonobob/riparafoto.git
-   cd riparafoto
+   git clone https://github.com/iosonobob/RestoreByteAI.git
+   cd RestoreByteAI
    ```
 
-2. **Crea un ambiente virtuale (consigliato)**:
+2. **Create a virtual environment (recommended)**:
    ```bash
    python -m venv venv
-   # Su Windows:
+   # On Windows:
    venv\Scripts\activate
-   # Su Linux / macOS:
+   # On Linux / macOS:
    source venv/bin/activate
    ```
 
-3. **Installa PyTorch con supporto CUDA** (se hai una GPU NVIDIA):
-   Consulta [pytorch.org](https://pytorch.org/get-started/locally/) per la stringa esatta. Ad esempio per CUDA 12.4:
+3. **Install PyTorch with CUDA support** (if you have an NVIDIA GPU):
+   Check [pytorch.org](https://pytorch.org/get-started/locally/) for the exact command. For example, for CUDA 12.4:
    ```bash
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
    ```
 
-4. **Installa le dipendenze**:
+4. **Install dependencies**:
    ```bash
    pip install -r requirements.txt
    ```
 
 ---
 
-## Utilizzo
+## Usage
 
-### Modalità Grafica (GUI)
+### Graphical Mode (GUI)
 
-Avvia la finestra interattiva:
+Launch the interactive window:
 ```bash
-python riparafoto.py --gui
+python photorepair.py --gui
 ```
-Dalla schermata potrai aggiungere foto, scegliere la cartella dove salvare i risultati e avviare la riparazione.
+From the GUI you can add photos, select the output folder, and start the repair process.
 
-### Modalità Linea di Comando (CLI)
+### Command-Line Mode (CLI)
 
-- **Riparare una singola foto**:
+- **Repair a single photo**:
   ```bash
-  python riparafoto.py "percorso/foto_danneggiata.jpg" -o "riparate"
+  python photorepair.py "path/to/damaged_photo.jpg" -o "repaired"
   ```
 
-- **Riparare un'intera cartella (anche sottocartelle)**:
+- **Repair an entire folder (including subfolders)**:
   ```bash
-  python riparafoto.py "C:\FotoDaRiparare" -o "C:\FotoRiparate" -r
+  python photorepair.py "C:\PhotosToRepair" -o "C:\RepairedPhotos" -r
   ```
 
-- **Forzare l'analisi visiva su immagini apparentemente integre**:
+- **Force deep visual scan on apparently intact images**:
   ```bash
-  python riparafoto.py "foto.jpg" --forza
+  python photorepair.py "photo.jpg" --force
   ```
 
 ---
 
-## Licenza
+## License
 
-Questo progetto è rilasciato sotto licenza [MIT](LICENSE).
+This project is released under the [MIT](LICENSE) license.
