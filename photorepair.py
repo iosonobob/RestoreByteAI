@@ -72,6 +72,18 @@ LAMA_CONTEXT = 8
 # mask, so a large feather keeps a large fraction of the damaged content. With
 # feather=15 a 16-row MCU band kept ~43% of the placeholder; 6 keeps ~14%.
 BLEND_FEATHER_STRUCT = 6
+
+# --- FIX9: adaptive refinement tunables (single source of truth) ---
+# REFINE_PASSES: max refinement rounds over ALREADY-inpainted regions (pass 2/3
+# explicitly exclude those pixels, so residual artifacts inside them were only
+# reachable by re-running the whole pipeline, with a JPEG generation loss).
+REFINE_PASSES = 2
+# REFINE_DEV_THR: per-channel LAB distance from the 21x21 local median above
+# which a pixel inside the inpainted zone counts as residual artifact. Auto-
+# tightens (+6/+12/+20) when the mask would exceed 35% of the zone.
+REFINE_DEV_THR = 10
+# REFINE_MIN_PX: below this many residual pixels a refinement pass is a no-op.
+REFINE_MIN_PX = 400
 print(f"\n{'='*60}")
 if DEVICE == "cuda":
     gpu_name = torch.cuda.get_device_name(0)
@@ -1577,6 +1589,105 @@ def blend_masked(orig: Image.Image, new: Image.Image, mask_np: np.ndarray, feath
     res = o * (1.0 - m) + n * m
     return Image.fromarray(np.clip(res, 0, 255).astype(np.uint8))
 
+def _residual_anomaly_mask(rgb: np.ndarray, zone: np.ndarray, thr: int = REFINE_DEV_THR,
+                           min_area: int = 60, budget: float = 0.35) -> np.ndarray:
+    """FIX9: adaptive residual mask for the refinement pass.
+
+    Flags pixels inside `zone` (already inpainted) whose per-channel LAB
+    distance from the local expected distribution (21x21 median) exceeds
+    `thr`. Components smaller than `min_area` px are texture/noise and are
+    dropped; if the mask would cover more than `budget` of the zone the
+    threshold tightens adaptively (mirrors mask_row_bands). The mask is
+    clipped to `zone`: healthy pixels can never enter it by construction."""
+    zone = zone.astype(bool)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    med = cv2.medianBlur(lab, 21)
+    dev = np.abs(lab.astype(np.int16) - med.astype(np.int16)).max(2)
+    zm = zone.mean()
+    for t in (thr, thr + 6, thr + 12, thr + 20):
+        m = ((dev > t) & zone).astype(np.uint8)
+        if zm <= 0 or m.mean() / zm <= budget:
+            break
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    out = np.zeros_like(m)
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= min_area:
+            out[cc == i] = 255
+    return cv2.dilate(out, np.ones((5, 5), np.uint8)) * zone.astype(np.uint8)
+
+def _zone_quality(rgb: np.ndarray, zone: np.ndarray) -> float:
+    """FIX9: robust quality index for the refinement loop.
+
+    Median |Laplacian| over the zone. Median (not mean: artifacts are sparse
+    and high-contrast, so they inflate the mean and their legitimate removal
+    would look like a quality DROP) is insensitive to localized artifacts as
+    long as they cover less than half the zone; the mask budget (35%) keeps
+    that invariant."""
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    lap = np.abs(cv2.Laplacian(g, cv2.CV_32F))
+    vals = lap[zone]
+    return float(np.median(vals)) if vals.size else 0.0
+
+def refine_residuals(lama, rgb: np.ndarray, zone: np.ndarray, error_log: list,
+                     max_passes: int = REFINE_PASSES) -> np.ndarray:
+    """FIX9: light adaptive refinement over already-inpainted regions only.
+
+    Pass 2/3 exclude pixels that were already inpainted, so residual artifacts
+    inside those regions were only reachable by re-running the whole pipeline
+    (with a JPEG generation loss). This pass re-detects them in place with an
+    adaptive statistical mask (_residual_anomaly_mask) and re-runs LaMa on
+    those pixels only, with a tight 3px blend. Stop criteria (automatic):
+      - a pass is rejected by the neon/detail guard (_guarded),
+      - the robust zone quality index (_zone_quality) worsens by >30%,
+      - the residual count does not decrease vs the previous pass (no gain),
+      - a pass changes less than 0.1% of the image,
+      - fewer than REFINE_MIN_PX residual pixels remain, or max_passes.
+    Healthy pixels outside `zone` are never modified (mask clipped to zone)."""
+    if lama is None or zone is None or not zone.any():
+        return rgb
+    zone = cv2.dilate(zone.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    out = np.asarray(rgb).copy()
+    done = np.zeros(out.shape[:2], bool)
+    prev_px = None
+    for p in range(max_passes):
+        m = _residual_anomaly_mask(out, zone & ~done)
+        n_px = int((m > 0).sum())
+        if n_px < REFINE_MIN_PX:
+            error_log.append(f"rifinitura {p + 1}: residui {n_px} px sotto soglia "
+                             f"({REFINE_MIN_PX}) - skip")
+            break
+        if prev_px is not None and n_px >= prev_px:
+            error_log.append(f"rifinitura {p + 1}: stop, nessun guadagno "
+                             f"(residui {n_px} >= {prev_px} della passata precedente)")
+            break
+        prev_px = n_px
+        q_before = _zone_quality(out, zone)
+
+        def _do(r, _m=m):
+            inp = lama_inpaint_tiled(lama, r, _m)
+            return np.array(blend_masked(Image.fromarray(r), Image.fromarray(inp),
+                                         _m, feather=3).convert("RGB"))
+
+        hc = (zone & (m == 0)).astype(np.uint8)
+        hc = cv2.erode(hc, np.ones((9, 9), np.uint8)).astype(bool)
+        nxt = _guarded((out, _do), f"rifinitura {p + 1}", error_log,
+                       healthy=hc if hc.any() else None)
+        q_after = _zone_quality(nxt, zone)
+        changed = float((np.abs(nxt.astype(np.int16) - out.astype(np.int16)).max(2) > 2).mean())
+        error_log.append(f"rifinitura {p + 1}: {n_px} px residui, changed {changed:.2%}, "
+                         f"quality zona {q_before:.2f}->{q_after:.2f}")
+        if np.array_equal(nxt, out):
+            break
+        if q_before > 0 and q_after < 0.7 * q_before:
+            error_log.append(f"rifinitura {p + 1}: SCARTATO over-smoothing "
+                             f"(quality zona {q_before:.2f}->{q_after:.2f})")
+            break
+        out = nxt
+        done |= (m > 0)
+        if changed < 0.001:
+            break
+    return out
+
 def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = None,
                        report=None, force=False, visual=True, ref_path=None,
                        mcu_grid: int = 16, rows_per_interval: int = 1, evidence: bool = False):
@@ -1729,6 +1840,14 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
             if 'already_inpainted' in locals():
                 already_inpainted |= (bands > 0)
             res = Image.fromarray(rgb_out)
+
+    # FIX9: adaptive refinement over ALREADY-inpainted regions only (pass 2/3
+    # never revisit those pixels; residuals inside them were previously only
+    # reachable by re-running the whole pipeline with a JPEG generation loss).
+    if visual and lama is not None and 'already_inpainted' in locals() and already_inpainted.any():
+        rgb_out = np.array(res.convert("RGB"))
+        rgb_out = refine_residuals(lama, rgb_out, already_inpainted, error_log)
+        res = Image.fromarray(rgb_out)
 
     # FIX5: GFPGAN con soglie più alte per evitare falsi positivi
     from photorepair_extras import restore_faces_selective
