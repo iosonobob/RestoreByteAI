@@ -1214,7 +1214,23 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
             if aligned:
                 mask[y1:y2 + 1] = cand[y1:y2 + 1] * 255   # niente fill first→last
             elif strong:
-                extra[y1:y2 + 1] = cand[y1:y2 + 1] * 255
+                band = cand[y1:y2 + 1]
+                # FIX11: a speckled extras mask leaves damaged-but-subthreshold
+                # pixels inside the band as trusted LaMa context. Measured on
+                # IMG_3325 band 2868-2940 (v9): 68% of the band was unmasked and
+                # LaMa re-synthesized stripes into 76% of its own fill there.
+                # Solidify horizontally: full band rows over columns with band
+                # evidence (>=2 px), closing gaps up to one MCU width, so LaMa
+                # synthesizes from healthy rows above/below instead of from the
+                # striped band itself. The aligned path is deliberately left
+                # speckled: solidifying it would inflate the budgeted mask and
+                # trigger the global thr auto-tightening (the fix10 lesson).
+                colsup = (band.sum(axis=0) >= 2).astype(np.uint8)[None, :]
+                colsup = cv2.morphologyEx(
+                    colsup, cv2.MORPH_CLOSE,
+                    np.ones((1, 2 * grid + 1), np.uint8))
+                solid = np.repeat(colsup, band.shape[0], axis=0)
+                extra[y1:y2 + 1] = np.maximum(band, solid) * 255
         # bande alte (>max_band) scartate: sono texture, non glitch
         y = y2 + 1
     mask[:20] = 0; mask[-20:] = 0
