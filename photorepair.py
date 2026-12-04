@@ -131,10 +131,17 @@ def _get_gfpgan():
             try:
                 import torchvision.transforms.functional as F
                 sys.modules['torchvision.transforms.functional_tensor'] = F
+                import gfpgan as _gfpgan_pkg
                 from gfpgan import GFPGANer
-                print(f"[INFO] Downloading/Loading GFPGAN face restoration model...")
+                _local_candidates = [
+                    Path(__file__).resolve().parent / "gfpgan" / "weights" / "GFPGANv1.4.pth",
+                    Path(_gfpgan_pkg.__file__).resolve().parent / "weights" / "GFPGANv1.4.pth",
+                ]
+                _local_gfp = next((str(p) for p in _local_candidates if p.is_file()), None)
+                _model_src = _local_gfp or "https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth"
+                print(f"[INFO] {'Loading local' if _local_gfp else 'Downloading/Loading'} GFPGAN face restoration model...")
                 _GFPGAN = GFPGANer(
-                    model_path='https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth',
+                    model_path=_model_src,
                     upscale=1,
                     arch='clean',
                     channel_multiplier=2,
