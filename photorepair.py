@@ -1179,6 +1179,7 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
     frac = cand.mean(1)
     core, edge = frac > min_frac, frac > grow
     mask = np.zeros((h, w), np.uint8)
+    extra = np.zeros((h, w), np.uint8)
     y = 0
     while y < h:
         if not core[y]:
@@ -1192,16 +1193,32 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
         # allineamento griglia MCU: bordo entro 3 px da multiplo di grid
         aligned = ((y1 % grid <= 3) or (grid - y1 % grid <= 3) or
                    (y2 % grid <= 3) or (grid - y2 % grid <= 3))
-        if band_h <= max_band and aligned:
-            mask[y1:y2 + 1] = cand[y1:y2 + 1] * 255   # niente fill first→last
+        # FIX10: the cumulative MCU-row deficit shifts damage bands off the
+        # 16-px grid (measured on IMG_3325: every rejected band starts at
+        # y1%16==4, peak frac up to 0.95). Inside damaged neighborhoods (ROI
+        # derived from the structural mask) a misaligned band with strong row
+        # evidence (peak frac > 0.25) is masked anyway; without a ROI the
+        # alignment rule is unchanged, so intact images are unaffected. The
+        # extras are kept OUT of the budget recursion: letting them inflate
+        # the pass-1 mask would raise thr globally and erase the fix.
+        strong = (roi is not None and roi[y1:y2 + 1].any()
+                  and frac[y1:y2 + 1].max() > 0.25)
+        if band_h <= max_band:
+            if aligned:
+                mask[y1:y2 + 1] = cand[y1:y2 + 1] * 255   # niente fill first→last
+            elif strong:
+                extra[y1:y2 + 1] = cand[y1:y2 + 1] * 255
         # bande alte (>max_band) scartate: sono texture, non glitch
         y = y2 + 1
     mask[:20] = 0; mask[-20:] = 0
     mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
-    # auto-tightening se supera il budget
+    extra = cv2.dilate(extra, np.ones((5, 5), np.uint8))
+    extra[:20] = 0; extra[-20:] = 0
+    # auto-tightening se supera il budget (sulla parte strict)
     if mask.mean() / 255 > budget and thr < 40:
-        return mask_row_bands(rgb, thr + 6, min_frac * 1.6, max_band, grow, roi, grid, budget)
-    return mask
+        base = mask_row_bands(rgb, thr + 6, min_frac * 1.6, max_band, grow, roi, grid, budget)
+        return np.maximum(base, extra)
+    return np.maximum(mask, extra)
 
 def mask_bad_blocks(rgb, mcu=16, k=6.0, roi=None, budget=0.05):
     ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.float32)
