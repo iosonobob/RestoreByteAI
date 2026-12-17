@@ -75,6 +75,8 @@ BLEND_FEATHER_STRUCT = 6
 # THIN_STRIP_MAX_H: holes up to this height (one or two lost MCU rows plus the
 # 9px structural dilation) get the edge-directed fill instead of raw LaMa.
 THIN_STRIP_MAX_H = 48
+# BOUNDARY_ITERS: max detect+inpaint rounds of the post-inpaint boundary-match.
+BOUNDARY_ITERS = 3
 
 # --- FIX9: adaptive refinement tunables (single source of truth) ---
 # REFINE_PASSES: max refinement rounds over ALREADY-inpainted regions (pass 2/3
@@ -920,6 +922,191 @@ def _degrade_ac(mcus_coeffs, idx_start, n_mcu, bad, k):
         bad.append((k, n_mcu, idx_start + m, idx_start + m + 1))
     return mcus_coeffs
 
+def _parse_run(words, nbits, start, blocks, jumps, max_mcus, collect=False):
+    """Decode MCUs from bit `start` with fresh DC predictors until the data ends.
+
+    No absolute DC bound (a run starting mid-interval carries an unknown DC
+    offset); the MCU-to-MCU DC jump bound and AC checks of _decode_interval
+    stay. Returns (mcus, starts, end, exact): mcus is the count, or the
+    coefficient list with collect=True; exact means the run stopped on an MCU
+    boundary with only 1-bit padding left, i.e. exactly at the RST marker."""
+    jl, jc = jumps
+    pos, pred, starts, out = start, [0, 0, 0], [], []
+    while True:
+        left = nbits - pos
+        if left <= 7:
+            pad = (words[pos >> 3] >> (24 - (pos & 7) - left)) & ((1 << left) - 1)
+            return (out if collect else len(starts)), starts, pos, pad == (1 << left) - 1
+        if len(starts) >= max_mcus:
+            break
+        starts.append(pos)
+        prev = tuple(pred)
+        mcu = []
+        for b in blocks:
+            dct, act, ci, q = b[:4]
+            v = dct[(words[pos >> 3] >> (8 - (pos & 7))) & 0xFFFF]
+            if not v: return (out if collect else len(starts) - 1), starts, pos, False
+            pos += v >> 8
+            s = v & 255
+            if s > 11: return (out if collect else len(starts) - 1), starts, pos, False
+            diff = 0
+            if s:
+                diff = (words[pos >> 3] >> (24 - (pos & 7) - s)) & ((1 << s) - 1)
+                pos += s
+                if diff < (1 << (s - 1)): diff -= (1 << s) - 1
+                pred[ci] += diff
+            k, ac, eob = 1, [], False
+            while k < 64:
+                v = act[(words[pos >> 3] >> (8 - (pos & 7))) & 0xFFFF]
+                if not v: return (out if collect else len(starts) - 1), starts, pos, False
+                pos += v >> 8
+                rs = v & 255
+                s2 = rs & 15
+                if s2:
+                    k += rs >> 4
+                    if k > 63 or s2 > 10 or (1 << (s2 - 1)) * q[k] > 2600:
+                        return (out if collect else len(starts) - 1), starts, pos, False
+                    val = (words[pos >> 3] >> (24 - (pos & 7) - s2)) & ((1 << s2) - 1)
+                    pos += s2
+                    if val < (1 << (s2 - 1)): val -= (1 << s2) - 1
+                    ac.append((rs >> 4, s2, val))
+                    k += 1
+                elif rs == 0xF0:
+                    k += 16
+                    ac.append((15, 0, 0))
+                elif rs == 0:
+                    eob = True
+                    break
+                else:
+                    return (out if collect else len(starts) - 1), starts, pos, False
+            if pos > nbits: return (out if collect else len(starts) - 1), starts, pos, False
+            mcu.append((ci, diff, ac, eob))
+        if len(starts) > 1 and any(abs(pred[ci] - prev[ci]) > (jl if ci == 0 else jc) for ci in range(3)):
+            return (out if collect else len(starts) - 1), starts, pos, False
+        if collect: out.append(mcu)
+    return (out if collect else len(starts)), starts, pos, False
+
+def _mcu_dc(mcus) -> np.ndarray:
+    """Absolute DC per MCU and component (mean over the component's blocks), quantized units."""
+    out = np.full((len(mcus), 3), np.nan)
+    pred = [0, 0, 0]
+    for m, mcu in enumerate(mcus):
+        acc, cnt = [0.0, 0.0, 0.0], [0, 0, 0]
+        for ci, diff, _ac, _e in mcu:
+            pred[ci] += diff; acc[ci] += pred[ci]; cnt[ci] += 1
+        for ci in range(3):
+            if cnt[ci]: out[m, ci] = acc[ci] / cnt[ci]
+    return out
+
+def _rebase(mcus, base):
+    """Shift a DC chain: add base[ci] to the first block of each component of mcus[0]."""
+    if not mcus:
+        return mcus
+    seen, first = set(), []
+    for ci, d, ac, e in mcus[0]:
+        if ci not in seen:
+            d += int(base[ci]); seen.add(ci)
+        first.append((ci, d, ac, e))
+    return [first] + mcus[1:]
+
+def _chain_end(mcus) -> list:
+    """DC predictors after a run of MCUs decoded from fresh predictors."""
+    p = [0, 0, 0]
+    for mcu in mcus:
+        for ci, d, _a, _e in mcu: p[ci] += d
+    return p
+
+def _realign_interval(buf, n_mcu, keep, blocks, jumps, nb, min_tail: int = 4,
+                      tau: float = 20.0, max_med: float = 12.0):
+    """End-anchored recovery of a damaged restart interval that is one MCU row.
+
+    Measured on the 3 damaged files: bytes are lost or garbled INSIDE an
+    interval, but the Huffman stream self-synchronizes and the data after the
+    damage decodes exactly up to the RST marker. Those last MCUs belong at the
+    END of the row (the old resync searched only 768 bits / 16 lost MCUs and
+    placed tails wrongly or not at all).
+      - one run decodes from the marker to the next one: the loss sits inside
+        it (sometimes before MCU 0, which shifted whole rows sideways). Split
+        it where left- vs right-aligned placement best matches the DC of the
+        neighbor rows `nb` (n_mcu x 3, NaN = unknown).
+      - otherwise: keep the strict head, scan forward for the first bit from
+        which >= min_tail MCUs decode exactly to the marker.
+    Each part gets its own DC offset (a corrupted DC diff shifts the rest of
+    the chain): median DC difference against the neighbor rows. Junk MCUs at
+    the junction are trimmed (dropping one costs `tau` pixel levels, keeping
+    one costs its DC mismatch). Clean rows of IMG_3325 mismatch their
+    neighbors by 2.9 levels per MCU (median, p99 14); a tail still above
+    `max_med` is rejected. Returns (head, tail) as DC chains with absolute
+    values from fresh predictors, head at [0, len(head)) and tail at
+    [n_mcu - len(tail), n_mcu), or None."""
+    nbits = len(buf) * 8
+    if nbits < 64 or not np.isfinite(nb).any():
+        return None
+    w = np.array([1.0, 0.5, 0.5])
+    qs = np.array([next((b[3][0] for b in blocks if b[2] == ci), 1) for ci in range(3)])
+
+    def _offset(rel, ref):   # NaN where no reference for that component
+        d = ref - rel
+        return np.array([float(np.nanmedian(d[:, ci])) if np.isfinite(d[:, ci]).any() else np.nan
+                         for ci in range(3)])
+
+    def _cost(a, ref):   # per-MCU DC mismatch in pixel levels, unknown -> 0
+        return np.nansum(np.abs(a - ref) * w * qs / 8.0, axis=1)
+
+    words = _bit_words(buf)
+    run, starts, end, exact = _parse_run(words, nbits, 0, blocks, jumps, n_mcu, collect=True)
+    if exact and min_tail <= len(run) <= n_mcu:
+        rel = _mcu_dc(run)
+        X, shift = len(run), n_mcu - len(run)
+        off_l = np.nan_to_num(_offset(rel[:32], nb[:min(X, 32)]))
+        off_r = _offset(rel[-32:], nb[n_mcu - min(X, 32):])
+        off_r = np.where(np.isnan(off_r), _offset(rel, nb[shift:]), off_r)
+        if np.isnan(off_r[0]):
+            return None
+        off_r = np.nan_to_num(off_r)
+        for _ in range(2):   # offsets from the last/first 32 MCUs, then from each side of the split
+            lc, rc = _cost(rel + off_l, nb[:X]), _cost(rel + off_r, nb[shift:])
+            tot = np.concatenate([[0.0], np.cumsum(lc)]) + rc.sum() - np.concatenate([[0.0], np.cumsum(rc)])
+            g = int(np.argmin(tot))
+            if g < X:
+                o = _offset(rel[g:], nb[shift + g:])
+                off_r = np.where(np.isnan(o), off_r, o)
+            if g > 0:
+                off_l = np.nan_to_num(_offset(rel[:g], nb[:g]))
+        head, tail = run[:g], run[g:]
+        tail = _rebase(tail, _chain_end(head))   # tail values relative to fresh predictors
+    else:
+        head = run[:keep]
+        p = starts[keep] if keep < len(starts) else end
+        while p < nbits - 8:
+            n, st, _e, ex = _parse_run(words, nbits, p, blocks, jumps, n_mcu - len(head))
+            if ex and n >= min_tail:
+                break
+            # converged into real data, then hit more damage: resume near that point
+            p = st[n - 2] if n >= 8 else p + 1
+        else:
+            return None
+        tail = _parse_run(words, nbits, p, blocks, jumps, n_mcu - len(head), collect=True)[0]
+        off_l = np.nan_to_num(_offset(_mcu_dc(head)[:32], nb[:min(len(head), 32)])) if head else np.zeros(3)
+        rel = _mcu_dc(tail)
+        off_r = _offset(rel, nb[n_mcu - len(tail):])
+        if np.isnan(off_r).any():   # no vertical reference: assume continuity with the head
+            if not head:
+                return None
+            off_r = np.where(np.isnan(off_r), _mcu_dc(head)[-1] + off_l - rel[0], off_r)
+    if not tail:
+        return None
+    oh, ot = np.round(off_l), np.round(off_r)
+    ch = _cost(_mcu_dc(head) + oh, nb[:len(head)]) if head else np.zeros(0)
+    ct = _cost(_mcu_dc(tail) + ot, nb[n_mcu - len(tail):])
+    gh = int(np.argmin(np.concatenate([[0.0], np.cumsum(ch)]) + tau * (len(head) - np.arange(len(head) + 1))))
+    gt = int(np.argmin(tau * np.arange(len(tail) + 1) + ct.sum() - np.concatenate([[0.0], np.cumsum(ct)])))
+    # the loss cuts through an MCU: the one on each side of the junction is junk
+    gh, gt = max(0, gh - 1), gt + 1
+    if len(tail) - gt < min_tail or np.median(ct[gt:]) > max_med:
+        return None
+    return _rebase(head[:gh], oh), _rebase(tail[gt:], np.array(_chain_end(tail[:gt])) + ot)
+
 def repair_baseline_v3(data: bytes, segs, params, results, margin: int = 2):
     ecs_i = next(i for i, s in enumerate(segs) if s.marker is None)
     out = bytearray(b"\xff\xd8")
@@ -945,10 +1132,64 @@ def repair_baseline_v3(data: bytes, segs, params, results, margin: int = 2):
             "encode_failed": 0,
             "no_enc_or_bounds": 0,
             "too_few_remaining": 0,
-        }
+        },
+        "realigned": 0,
     }
 
     dc_lim_l, dc_lim_c = _dc_jump_limits(blocks)
+    # End-anchored realignment needs interval k == MCU row k. Pre-decode the
+    # clean rows once: their DCs are the vertical reference for damaged rows.
+    realign = bool(ri) and ri == mx and bool(enc)
+    row_dc: dict[int, np.ndarray] = {}
+    med_len = float(np.median([len(r[6]) for r in results if r[2] is None] or [0]))
+    if realign:
+        for k, r in enumerate(results):
+            if r[2] in (None, "excess data"):
+                c, _ = _decode_coeffs(r[6], r[7], blocks)
+                for m_idx, m_c in enumerate(c):
+                    all_mcus[k * ri + m_idx] = m_c
+                if len(c) == r[7]:
+                    row_dc[k] = _mcu_dc(c)
+
+    def _realigned_piece(k, n_mcu, head, tail):
+        """Encode head + DC-ramp placeholders + offset-corrected tail."""
+        idx_base = k * ri
+        n_lost = n_mcu - len(head) - len(tail)
+        p_head = [0, 0, 0]
+        for mr in head:
+            for ci2, d2, _a, _e in mr: p_head[ci2] += d2
+        first = {}
+        for ci2, d2, _a, _e in tail[0]:
+            first.setdefault(ci2, d2)
+        target = [first.get(ci, 0) for ci in range(3)]
+        cur, ph = p_head[:], []
+        for i in range(n_lost):
+            ref_m = all_mcus.get(idx_base + len(head) + i - mx)
+            mr_ph = []
+            for j, bb in enumerate(blocks):
+                ci2 = bb[2]
+                # DC ramp from the head tone to the tail tone (placeholders are masked)
+                want = p_head[ci2] + round((target[ci2] - p_head[ci2]) * (i + 1) / (n_lost + 1))
+                d = want - cur[ci2] if ci2 not in [b[2] for b in blocks[:j]] else 0
+                cur[ci2] += d
+                ac2, e2 = ([], True)
+                if ref_m is not None and j < len(ref_m) and ref_m[j][0] == ci2:
+                    ac2, e2 = ref_m[j][2], ref_m[j][3]
+                mr_ph.append((ci2, d, ac2, e2))
+            ph.append(mr_ph)
+        seen, t0 = set(), []
+        for ci2, d2, ac2, e2 in tail[0]:
+            if ci2 not in seen:
+                d2 = d2 - cur[ci2]; seen.add(ci2)
+            t0.append((ci2, d2, ac2, e2))
+        rec = _encode_interval(head + ph + [t0] + tail[1:], blocks, enc)
+        if rec is None:
+            return None
+        for m_idx, m_c in enumerate(head):
+            all_mcus[idx_base + m_idx] = m_c
+        for m_idx, m_c in enumerate(tail):
+            all_mcus[idx_base + n_mcu - len(tail) + m_idx] = m_c
+        return rec.replace(b"\xff\x00", b"\xff"), n_lost
     for k, (n_ok, starts, reason, pos, first_dc, last_dc, buf, n_mcu) in enumerate(results):
         if k: out += bytes([0xFF, 0xD0 + (k - 1) % 8])
         idx_base = k * ri if ri else 0
@@ -983,15 +1224,16 @@ def repair_baseline_v3(data: bytes, segs, params, results, margin: int = 2):
         if recoded is None:
             if reason is None:
                 kept += n_mcu; piece = buf; prev_last_dc = last_dc
-                # Memorizza coeffs se riusciamo a estrarli
-                coeffs_ok, _ = _decode_coeffs(buf, n_mcu, blocks)
-                for m_idx, m_c in enumerate(coeffs_ok):
-                    all_mcus[idx_base + m_idx] = m_c
+                if not realign:   # realign pre-decoded clean rows already
+                    coeffs_ok, _ = _decode_coeffs(buf, n_mcu, blocks)
+                    for m_idx, m_c in enumerate(coeffs_ok):
+                        all_mcus[idx_base + m_idx] = m_c
             elif reason == "excess data":
                 kept += n_mcu; piece = _cut_bits(buf, pos); prev_last_dc = last_dc
-                coeffs_ok, _ = _decode_coeffs(buf, n_mcu, blocks)
-                for m_idx, m_c in enumerate(coeffs_ok):
-                    all_mcus[idx_base + m_idx] = m_c
+                if not realign:
+                    coeffs_ok, _ = _decode_coeffs(buf, n_mcu, blocks)
+                    for m_idx, m_c in enumerate(coeffs_ok):
+                        all_mcus[idx_base + m_idx] = m_c
             elif dc_incoherent:
                 # Passo 3: degrado AC dei blocchi sospetti invece di scartare l'intero intervallo
                 degraded = False
@@ -1010,7 +1252,29 @@ def repair_baseline_v3(data: bytes, segs, params, results, margin: int = 2):
             else:
                 keep = max(0, n_ok - margin)
                 sync_done = False
-                if enc and 0 < keep < n_mcu - 1 and len(starts) > keep:
+                # buffers far longer than their neighbors hold two intervals
+                # (corrupted RST marker): their end is not this row's end
+                if realign and buf and len(buf) <= 1.6 * med_len:
+                    # mean DC of the clean rows above/below, else 2 rows away. Never a
+                    # repaired row: one wrong tail would become the next row's reference
+                    # (IMG_3325 rows 112-114 and 154-158 cascaded into streaks).
+                    refs = [row_dc[j] for j in (k - 1, k + 1) if j in row_dc] or \
+                           [row_dc[j] for j in (k - 2, k + 2) if j in row_dc]
+                    refs = [r[:n_mcu] for r in refs if len(r) >= n_mcu]
+                    nb = np.mean(refs, axis=0) if refs else np.full((n_mcu, 3), np.nan)
+                    ra = _realign_interval(buf, n_mcu, keep, blocks, (dc_lim_l, dc_lim_c), nb)
+                    if ra is not None:
+                        done_ra = _realigned_piece(k, n_mcu, *ra)
+                        if done_ra is not None:
+                            piece, n_lost = done_ra
+                            head, tail = ra[0], ra[1]
+                            kept += len(head) + len(tail)
+                            bad.append((k, n_mcu, len(head), len(head) + n_lost))
+                            resync_stats["realigned"] += 1
+                            sync_done = True
+                if sync_done:
+                    pass
+                elif enc and 0 < keep < n_mcu - 1 and len(starts) > keep:
                     resync_stats["attempted"] += 1
                     head_m, _, head_r, _, _, _ = _decode_interval(buf, keep, blocks, dc_jump_luma=dc_lim_l, dc_jump_chroma=dc_lim_c)
                     if head_r in (None, "excess data") and head_m == keep:
@@ -1107,8 +1371,8 @@ def repair_baseline_v3(data: bytes, segs, params, results, margin: int = 2):
                                 ph2.append(mr_ph)
                             rec2 = _encode_interval(head_c + ph2, blocks, enc)
                             if rec2 is not None:
+                                # placeholders are not recovered data: kept stays at keep
                                 piece = rec2.replace(b"\xff\x00", b"\xff")
-                                kept += n_mcu - keep
                     bad.append((k, n_mcu, keep, n_mcu))
         out += piece.replace(b"\xff", b"\xff\x00")
     params["resync_stats"] = resync_stats
@@ -1860,7 +2124,8 @@ def refine_residuals(lama, rgb: np.ndarray, zone: np.ndarray, error_log: list,
 
 def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = None,
                        report=None, force=False, visual=True, ref_path=None,
-                       mcu_grid: int = 16, rows_per_interval: int = 1, evidence: bool = False):
+                       mcu_grid: int = 16, rows_per_interval: int = 1, evidence: bool = False,
+                       bad=None, params: dict | None = None):
     if cv2 is None: return None
     rep = report or (lambda frac, msg: None)
     
@@ -2012,6 +2277,35 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
                 already_inpainted |= (bands > 0)
             res = Image.fromarray(rgb_out)
 
+    # Iterated boundary-match: before inpainting, an MCU next to a lost row can
+    # only be checked against one side (2x threshold, no isolated hits), so
+    # garbage there survived (IMG_3325 rows 85/186: grey and teal streaks).
+    # Once LaMa filled the lost rows both sides exist: re-check the damaged
+    # intervals on the reconstructed image, inpaint new hits, repeat until
+    # nothing new is found. Never re-flags already inpainted pixels.
+    if (visual and lama is not None and bad and params is not None
+            and 'already_inpainted' in locals()):
+        for it in range(BOUNDARY_ITERS):
+            rgb_out = np.array(res.convert("RGB"))
+            m_new, _n = mask_boundary_mismatch(Image.fromarray(rgb_out), bad, None, params)
+            if m_new is None:
+                break
+            m_new[already_inpainted] = 0
+            if int((m_new > 0).sum()) < REFINE_MIN_PX:
+                break
+            def _do_bm(r, _m=m_new):
+                return np.array(blend_masked(Image.fromarray(r), Image.fromarray(lama_inpaint_tiled(lama, r, _m)),
+                                             _m, feather=3).convert("RGB"))
+            hc_m = cv2.erode(((mask_combined == 0) & (m_new == 0)).astype(np.uint8),
+                             np.ones((9, 9), np.uint8)).astype(bool)
+            nxt = _guarded((rgb_out, _do_bm), f"boundary-match {it + 1} ({int((m_new > 0).sum())} px)",
+                           error_log, healthy=hc_m)
+            if nxt is rgb_out:
+                break
+            already_inpainted |= m_new > 0
+            mask_combined = np.maximum(mask_combined, m_new)
+            res = Image.fromarray(nxt)
+
     # FIX9: adaptive refinement over ALREADY-inpainted regions only (pass 2/3
     # never revisit those pixels; residuals inside them were previously only
     # reachable by re-running the whole pipeline with a JPEG generation loss).
@@ -2142,6 +2436,8 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
                                 if rs and rs.get("attempted", 0) > 0:
                                     active_reasons = {k: v for k, v in rs["reasons"].items() if v > 0}
                                     rs_note = f", resync: {rs['success']}/{rs['attempted']} ok (cut {rs['cut']}, {active_reasons})"
+                                if rs and rs.get("realigned"):
+                                    rs_note += f", end-anchored realign: {rs['realigned']} intervals"
                                 notes.append(f"repaired binary: {binary_recovered:.0%} recovered, {len(bad)} damaged intervals corrected{rs_note}")
         except Exception as e:
             details.append(f"binary check failed: {e}")
@@ -2194,7 +2490,8 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
     if opts.reconstruct and cv2 is not None and image is not None:
         rec = reconstruct_pixels(image, structural_mask, lambda frac, msg: rep(0.3 + 0.6 * frac, msg), 
                                  force=opts.force_repair, visual=True, ref_path=opts.reference_path,
-                                 mcu_grid=mcu_grid, rows_per_interval=rows_per_interval, evidence=bool(evidence))
+                                 mcu_grid=mcu_grid, rows_per_interval=rows_per_interval, evidence=bool(evidence),
+                                 bad=bad, params=params)
         if rec is not None:
             res, share, engine, mask_combined, error_log = rec
             details.extend(error_log)
