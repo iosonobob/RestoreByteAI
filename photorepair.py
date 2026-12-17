@@ -72,6 +72,9 @@ LAMA_CONTEXT = 8
 # mask, so a large feather keeps a large fraction of the damaged content. With
 # feather=15 a 16-row MCU band kept ~43% of the placeholder; 6 keeps ~14%.
 BLEND_FEATHER_STRUCT = 6
+# THIN_STRIP_MAX_H: holes up to this height (one or two lost MCU rows plus the
+# 9px structural dilation) get the edge-directed fill instead of raw LaMa.
+THIN_STRIP_MAX_H = 48
 
 # --- FIX9: adaptive refinement tunables (single source of truth) ---
 # REFINE_PASSES: max refinement rounds over ALREADY-inpainted regions (pass 2/3
@@ -1396,7 +1399,8 @@ def fix_head_dc_drift(im: Image.Image, bad, structural_mask, params: dict,
     runs of consecutive damaged intervals are resolved once a neighbor is
     corrected; corrections are idempotent (corrected segments measure ~0).
     """
-    if cv2 is None or not bad or rows_per_interval != 1:
+    # interval k == MCU row k only when the restart interval is exactly one row
+    if cv2 is None or not bad or params.get("ri") != params.get("mx"):
         return im, [], None
     rgb = np.asarray(im.convert("RGB"))
     H, W = rgb.shape[:2]
@@ -1529,6 +1533,78 @@ def fix_head_dc_drift(im: Image.Image, bad, structural_mask, params: dict,
             pass
     return fixed, log, (extra_mask if extra_mask.any() else None)
 
+def mask_boundary_mismatch(im: Image.Image, bad, structural_mask, params: dict,
+                           rows_per_interval: int = 1, thr: float = 10.0, gap: int = 3):
+    """Extend the structural mask over MCUs the decoder accepted but that are garbage.
+
+    A bit flip is detected by the Huffman decoder tens of MCUs after it happens
+    (keep = n_ok - margin is too optimistic), and a resynced tail can land at a
+    wrong offset. Measured on IMG_3325: 814 unmasked garbage MCUs in 49/66
+    damaged intervals. Classic JPEG boundary matching: an MCU whose top AND
+    bottom edges both jump against the neighboring rows, more than its own
+    inner vertical gradient, is not scene content (a real edge crosses at most
+    one boundary). 0 false positives on 17767 healthy MCUs of IMG_3325 at
+    thr=8. Starting from the damaged range [a, b), walk outward while MCUs are
+    flagged, tolerating `gap` clean MCUs.
+    Returns (mask, n_mcus) or (None, 0)."""
+    if cv2 is None or not bad or params.get("ri") != params.get("mx"):  # interval k == MCU row k
+        return None, 0
+    rgb = np.asarray(im.convert("RGB"))
+    H, W = rgb.shape[:2]
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    mw, mh = 8 * params.get("hmax", 2), 8 * params.get("vmax", 2)
+    nx = W // mw
+    sm = structural_mask if structural_mask is not None and structural_mask.shape == (H, W) \
+        else np.zeros((H, W), np.uint8)
+    out = np.zeros((H, W), np.uint8)
+    n_ext = 0
+    for k, n_mcu, a, b in bad:
+        y1, y2 = k * mh, (k + 1) * mh
+        if y1 < 1 or y2 >= H:
+            continue
+        cur = lab[y1:y2]
+        top = np.abs(cur[0] - lab[y1 - 1]).max(1)
+        bot = np.abs(cur[-1] - lab[y2]).max(1)
+        inner = np.abs(np.diff(cur, axis=0)).max(2).mean(0)
+        okT, okB = sm[y1 - 1] == 0, sm[y2] == 0
+        # Masked neighbor row (placeholder) is no reference: use the other side
+        # alone with a doubled threshold; no usable side -> never flagged.
+        s = np.where(okT & okB, np.minimum(top, bot) - inner,
+                     np.where(okT, top - inner - thr, np.where(okB, bot - inner - thr, -1e3)))
+        flag = s[:nx * mw].reshape(nx, mw).mean(1) > thr
+        both = (okT & okB)[:nx * mw].reshape(nx, mw).all(1)
+        n_cols = min(n_mcu, nx)
+
+        def _walk(start, step):
+            last, miss, c = None, 0, start
+            while 0 <= c < n_cols:
+                if flag[c]:
+                    last, miss = c, 0
+                else:
+                    miss += 1
+                    if miss > gap: break
+                c += step
+            return last
+
+        spans = []
+        h0 = _walk(a - 1, -1) if a > 0 else None
+        if h0 is not None: spans.append((h0, a))
+        t1 = _walk(b, 1) if b < n_cols else None
+        if t1 is not None: spans.append((b, t1 + 1))
+        # isolated flagged MCUs beyond the walk: mask them alone, not the clean
+        # gaps in between (gap=200 masked +933 MCUs for +273 hits). Two-sided
+        # only: 0 FP was measured for that test; one side can be a real edge.
+        covered = np.zeros(n_cols, bool)
+        for c1, c2 in spans: covered[c1:c2] = True
+        covered[a:b] = True
+        spans += [(int(c), int(c) + 1) for c in np.flatnonzero(flag[:n_cols] & both[:n_cols] & ~covered)]
+        for c1, c2 in spans:
+            out[y1:y2, c1 * mw:min(W, c2 * mw)] = 255
+            n_ext += c2 - c1
+    if not n_ext:
+        return None, 0
+    return cv2.dilate(out, np.ones((9, 9), np.uint8)), n_ext
+
 def mask_thin_row_glitches(rgb: np.ndarray, thr: int = 14, min_len: int = 40) -> np.ndarray:
     return mask_row_bands(rgb, thr=thr)
 
@@ -1618,6 +1694,56 @@ def lama_inpaint_hybrid(lama, rgb: np.ndarray, mask: np.ndarray, tile: int = 102
     return lama_inpaint_tiled(lama, rgb, mask, tile, overlap, context)
 
 from photorepair_extras import restore_faces_selective
+
+def fill_thin_strips(rgb: np.ndarray, inpainted: np.ndarray, mask: np.ndarray,
+                     max_h: int = THIN_STRIP_MAX_H, max_shift: int = 16,
+                     sigma: float = 3.0, hf_gain: float = 0.6) -> np.ndarray:
+    """Edge-directed fill for thin horizontal holes (lost MCU rows).
+
+    On 16-25 px tall, full-width strips LaMa propagates texture sideways
+    (hair and knit turn into horizontal streaks on IMG_3325). With healthy
+    rows right above and below, the structure is better taken from them: per
+    column, pick the displacement d that best matches the top boundary row at
+    x - d/2 with the bottom one at x + d/2 (edge direction), and interpolate
+    along that line. LaMa contributes only its high frequencies (texture).
+    Holes taller than max_h (several consecutive lost rows) keep LaMa as is."""
+    if cv2 is None or not mask.any():
+        return inpainted
+    H, W = mask.shape
+    lam = inpainted.astype(np.float32)
+    # boundary rows may cross other holes: never read placeholder garbage there
+    src = np.where((mask > 0)[..., None], lam, rgb.astype(np.float32))
+    hf = lam - cv2.GaussianBlur(lam, (0, 0), sigma)
+    out = lam.copy()
+    n, cc, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
+    for i in range(1, n):
+        x0, y0, w, h = (int(v) for v in stats[i, :4])
+        if h > max_h or y0 < 1 or y0 + h >= H:
+            continue
+        xa, xb = max(0, x0 - max_shift), min(W, x0 + w + max_shift)
+        T, B = src[y0 - 1, xa:xb], src[y0 + h, xa:xb]
+        xs = np.arange(xb - xa, dtype=np.float32)
+        best = np.full(xs.size, np.inf, np.float32)
+        disp = np.zeros(xs.size, np.float32)
+        for d in range(-max_shift, max_shift + 1):
+            t_ = np.stack([np.interp(xs - d / 2, xs, T[:, c]) for c in range(3)], 1)
+            b_ = np.stack([np.interp(xs + d / 2, xs, B[:, c]) for c in range(3)], 1)
+            cost = cv2.blur(np.abs(t_ - b_).sum(1)[None, :], (9, 1))[0] + 0.8 * abs(d)
+            upd = cost < best
+            best[upd], disp[upd] = cost[upd], d
+        disp = cv2.medianBlur(disp[None, :], 5)[0]
+        sub = cc[y0:y0 + h, xa:xb] == i
+        for r in range(h):
+            t = (r + 1) / (h + 1)
+            row_m = sub[r]
+            if not row_m.any():
+                continue
+            xt, xb_ = xs - t * disp, xs + (1 - t) * disp
+            low = np.stack([(1 - t) * np.interp(xt, xs, T[:, c]) + t * np.interp(xb_, xs, B[:, c])
+                            for c in range(3)], 1)
+            y = y0 + r
+            out[y, xa:xb][row_m] = low[row_m] + hf_gain * hf[y, xa:xb][row_m]
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 def blend_masked(orig: Image.Image, new: Image.Image, mask_np: np.ndarray, feather: int = 15) -> Image.Image:
     """Seamlessly blends new content over the original: 100% inside mask, short outward feather."""
@@ -1799,6 +1925,7 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
             rep(0.40, "running LaMa hybrid inpainting at native resolution...")
             error_log.append(f"LaMa: mask context +{LAMA_CONTEXT}px, structural blend feather {BLEND_FEATHER_STRUCT}px")
             inpainted_np = lama_inpaint_hybrid(lama, rgb, mask_combined)
+            inpainted_np = fill_thin_strips(rgb, inpainted_np, mask_combined)
             inpainted_img = Image.fromarray(inpainted_np)
             mask_base = np.maximum(structural_mask if structural_mask is not None else 0,
                                    vis_mask if vis_mask is not None else 0)
@@ -2056,6 +2183,13 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
                 structural_mask = np.maximum(structural_mask, extra_m)
         except Exception as e:
             details.append(f"head DC correction failed: {e}")
+        try:
+            ext_m, n_ext = mask_boundary_mismatch(image, bad, structural_mask, params, rows_per_interval)
+            if ext_m is not None:
+                structural_mask = np.maximum(structural_mask, ext_m)
+                details.append(f"boundary-match: {n_ext} MCU garbage accettati dal decoder mascherati")
+        except Exception as e:
+            details.append(f"boundary-match failed: {e}")
 
     if opts.reconstruct and cv2 is not None and image is not None:
         rec = reconstruct_pixels(image, structural_mask, lambda frac, msg: rep(0.3 + 0.6 * frac, msg), 

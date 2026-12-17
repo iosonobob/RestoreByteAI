@@ -8,3 +8,6 @@ simple-lama-inpainting>=0.1.0
 gfpgan>=1.3.8
 basicsr>=1.4.2
 facexlib>=0.3.0
+
+# tests (python -m pytest tests)
+pytest>=7.0
