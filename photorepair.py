@@ -2109,6 +2109,11 @@ def run_batch(files, opts: Options, emit, cancel: threading.Event | None = None)
     _free_vram()
     return counts, False
 
+def repaired_dir(chosen: str) -> Path:
+    """Sottocartella 'repaired' dentro la cartella scelta (senza duplicarla)."""
+    base = Path(chosen).expanduser()
+    return base if base.name.lower() == "repaired" else base / "repaired"
+
 def write_report(outdir: Path, items) -> Path | None:
     try:
         lines = [f"PhotoRepair - Technical Report - {datetime.now():%Y-%m-%d %H:%M}", ""]
@@ -2292,7 +2297,7 @@ def run_gui() -> None:
             if not dest:
                 messagebox.showinfo("PhotoRepair", "Please choose a destination folder.")
                 return
-            outdir = Path(dest)
+            outdir = self.outdir = repaired_dir(dest)
             try: outdir.mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 messagebox.showerror("PhotoRepair", f"Folder error:\n{e}")
@@ -2368,17 +2373,18 @@ def run_gui() -> None:
             if not cancelled: self.pbar["value"] = 1000
             self.status.set(("Cancelled. " if cancelled else "Completed: ") + summary + ".")
             lines = [("Cancelled: " if cancelled else "Completed: ") + summary + "."]
-            if self.written: lines.append(f"Saved {self.written} file(s) to:\n{self.dest.get()}")
+            if self.written: lines.append(f"Saved {self.written} file(s) to:\n{self.outdir}")
             else: lines.append("No files saved.")
             if counts.get("reconstructed"):
                 lines.append("Reconstructed photos are approximated: please review them.")
-            report_file = write_report(Path(self.dest.get().strip()), [(p, r) for p, r in self.reports if p is not None])
+            report_file = write_report(self.outdir, [(p, r) for p, r in self.reports if p is not None])
             if report_file: lines.append(f"Technical report:\n{report_file}")
             messagebox.showinfo("PhotoRepair", "\n\n".join(lines))
 
         def open_dest(self):
             d = self.dest.get().strip()
             if not d or not Path(d).is_dir(): return
+            if repaired_dir(d).is_dir(): d = str(repaired_dir(d))
             try:
                 if sys.platform.startswith("win"): os.startfile(d)
                 elif sys.platform == "darwin": subprocess.Popen(["open", d])
