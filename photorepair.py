@@ -1172,7 +1172,7 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
                    budget: float = 0.06) -> np.ndarray:
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.int16)
     h, w = lab.shape[:2]
-    sh = (3, 6, 9, 12, 15, 18)
+    sh = (8, 16, 20, 24, 28)
     up = np.median(np.stack([np.roll(lab, s, 0) for s in sh]), 0)
     dn = np.median(np.stack([np.roll(lab, -s, 0) for s in sh]), 0)
     dev = np.minimum(np.abs(lab - up).max(2), np.abs(lab - dn).max(2))
@@ -1243,7 +1243,7 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
         return np.maximum(base, extra)
     return np.maximum(mask, extra)
 
-def mask_bad_blocks(rgb, mcu=16, k=6.0, roi=None, budget=0.05):
+def mask_bad_blocks(rgb, mcu=16, k=7.5, roi=None, budget=0.06):
     ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.float32)
     H, W = ycc.shape[:2]
     ny, nx = (H + mcu - 1) // mcu, (W + mcu - 1) // mcu
@@ -1253,18 +1253,22 @@ def mask_bad_blocks(rgb, mcu=16, k=6.0, roi=None, budget=0.05):
     dev = np.abs(blk - med)
     scale = np.median(dev, axis=(0, 1)) * 1.4826 + 1e-3
     z = dev / scale
-    bad = (z[..., 1] > k) | (z[..., 2] > k) | (z[..., 0] > k * 1.5)
+    score = np.maximum(np.maximum(z[..., 1], z[..., 2]), z[..., 0] / 1.5)
+    rp_max = None
     if roi is not None:
         rp = np.pad(roi, ((0, ny*mcu-H), (0, nx*mcu-W)), mode='edge')
-        bad &= rp.reshape(ny, mcu, nx, mcu).max(axis=(1, 3)) > 0
+        rp_max = rp.reshape(ny, mcu, nx, mcu).max(axis=(1, 3)) > 0
+        score = np.where(rp_max, score, 0.0)
+    bad = score > k
+    if bad.mean() > budget:
+        # Keep only the most anomalous blocks within budget instead of dropping all
+        flat = score[bad]
+        if flat.size == 0:
+            return np.zeros((H, W), np.uint8)
+        thr_b = float(np.quantile(score.ravel(), max(0.0, 1.0 - budget)))
+        bad = score >= max(k, thr_b)
     m = np.repeat(np.repeat(bad, mcu, 0), mcu, 1)[:H, :W].astype(np.uint8) * 255
-    m = cv2.dilate(m, np.ones((5, 5), np.uint8))
-    if roi is not None:
-        # ROI comes from the structural loss map: those blocks are already known
-        # to be damaged, so the texture-shock budget must not zero them out
-        # (with real SD-card damage the budget was always exceeded -> empty mask).
-        return m
-    return m if m.mean() / 255 <= budget else np.zeros_like(m)
+    return cv2.dilate(m, np.ones((5, 5), np.uint8))
 
 def mask_chroma_spots(rgb: np.ndarray, thr: int = 45, sat_min: int = 150,
                       max_area: int = 60, max_total: float = 0.0005) -> np.ndarray:
@@ -1468,13 +1472,24 @@ def fix_head_dc_drift(im: Image.Image, bad, structural_mask, params: dict,
                 oU = float(np.median(dUp)); oD = float(np.median(dDn))
                 mad = float(np.median(np.abs(dUp - oU)) * 1.4826)
                 agree = float((np.abs(dUp - oU) <= max(8.0, 3.0 * mad)).mean())
-                if abs(oU) < 35.0 or abs(oD) < 25.0 or (oU > 0) != (oD > 0) or agree < 0.5:
+                min_agree = 0.60 if abs(oU) < 30.0 else 0.50
+                if abs(oU) < 16.0 or abs(oD) < 12.0 or (oU > 0) != (oD > 0) or agree < min_agree:
                     continue
                 if (k, x1) in acted:
                     continue
                 c_up = _corr(curL.mean(axis=1), lab[ry1:ry2, :, 0][:, vm].mean(axis=1))
+                ca_mad = float(np.median(np.abs(
+                    (lab[y1:y2, :, 1][:, vm] - lab[ry1:ry2, :, 1][:, vm])
+                    - np.median(lab[y1:y2, :, 1][:, vm] - lab[ry1:ry2, :, 1][:, vm])
+                )) * 1.4826)
+                cb_mad = float(np.median(np.abs(
+                    (lab[y1:y2, :, 2][:, vm] - lab[ry1:ry2, :, 2][:, vm])
+                    - np.median(lab[y1:y2, :, 2][:, vm] - lab[ry1:ry2, :, 2][:, vm])
+                )) * 1.4826)
+                chroma_noisy = max(ca_mad, cb_mad) > 12.0
+                c_thr = 0.85 if abs(oU) < 50.0 else 0.75
                 seg_desc = f"interval {k} mcus[{x1 // mcu_w}:{x2 // mcu_w}]"
-                if c_up >= 0.75:
+                if c_up >= c_thr and not chroma_noisy:
                     # shifted real content: subtract the offset, keep the texture
                     sL = float(np.clip(0.5 * (oU + oD), -255.0, 255.0))
                     for ch in range(3):
@@ -1493,7 +1508,7 @@ def fix_head_dc_drift(im: Image.Image, bad, structural_mask, params: dict,
                     log.append(f"head DC garbage: {seg_desc} masked for AI "
                                f"(corr {c_up:.2f}, up {oU:+.0f} / down {oD:+.0f})")
                 acted.add((k, x1))
-                if c_up >= 0.75:
+                if c_up >= c_thr and not chroma_noisy:
                     corrected_bands.add((y1, y2))
                 changed = True
         if not changed:
@@ -1600,30 +1615,19 @@ def lama_inpaint_tiled(lama, rgb: np.ndarray, mask: np.ndarray, tile_size: int =
 
 def lama_inpaint_hybrid(lama, rgb: np.ndarray, mask: np.ndarray, tile: int = 1024, overlap: int = 256, gmax: int = 1536,
                         context: int = LAMA_CONTEXT) -> np.ndarray:
-    local = lama_inpaint_tiled(lama, rgb, mask, tile, overlap, context)
-    if (mask > 0).mean() < 0.12: return local
-    s = gmax / max(rgb.shape[:2])
-    if s >= 1: return local
-    mask_in = cv2.dilate(mask, np.ones((2 * context + 1, 2 * context + 1), np.uint8)) if context > 0 else mask
-    small = cv2.resize(rgb, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-    smask = cv2.resize(mask_in, None, fx=s, fy=s, interpolation=cv2.INTER_NEAREST)
-    g = np.array(lama(Image.fromarray(small), Image.fromarray(smask)))
-    g = cv2.resize(g, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4)
-    lf = cv2.GaussianBlur(g, (0, 0), 24)
-    hf = local.astype(np.float32) - cv2.GaussianBlur(local, (0, 0), 24)
-    out = np.clip(lf + hf, 0, 255).astype(np.uint8)
-    res = local.copy(); m = mask > 0; res[m] = out[m]
-    return res
+    return lama_inpaint_tiled(lama, rgb, mask, tile, overlap, context)
 
 from photorepair_extras import restore_faces_selective
 
 def blend_masked(orig: Image.Image, new: Image.Image, mask_np: np.ndarray, feather: int = 15) -> Image.Image:
-    """Seamlessly blends new content over the original, preserving unmasked healthy pixels."""
-    feather = max(feather, 1)
+    """Seamlessly blends new content over the original: 100% inside mask, short outward feather."""
     binm = (mask_np > 0).astype(np.uint8)
-    dist = cv2.distanceTransform(binm, cv2.DIST_L2, 3)
-    ramp = min(feather * 0.5, max(float(dist.max()), 1e-3))
-    m = np.clip(dist / ramp, 0.0, 1.0)[..., None]
+    if feather <= 1:
+        m = binm.astype(np.float32)[..., None]
+    else:
+        ramp = min(3.0, feather * 0.5)
+        dist_out = cv2.distanceTransform(1 - binm, cv2.DIST_L2, 3)
+        m = np.clip(1.0 - dist_out / ramp, 0.0, 1.0)[..., None]
     o = np.asarray(orig.convert("RGB"), np.float32)
     n = np.asarray(new.convert("RGB").resize(orig.size, Image.LANCZOS), np.float32)
     res = o * (1.0 - m) + n * m
