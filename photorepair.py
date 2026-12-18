@@ -18,7 +18,6 @@ import re
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import traceback
 import warnings
@@ -62,12 +61,15 @@ FACE_KEEP_REAL = 0.3
 FACE_GFP_WEIGHT = 0.5
 
 # --- LaMa band-inpainting tunables (single source of truth) ---
-# LAMA_CONTEXT: the mask handed to LaMa is dilated by this many pixels. The ring
-# (a) removes undetected damaged pixels from LaMa's trusted context (LaMa was
-# propagating the very corruption adjacent to the strips), and (b) widens narrow
-# strips so LaMa has room to synthesize texture instead of echoing its input.
-# The ring's output is discarded by the blend, which uses the precise mask.
-LAMA_CONTEXT = 8
+# LAMA_CONTEXT: the mask handed to LaMa is dilated by this many pixels, so that
+# damaged pixels next to the hole do not become trusted context. The ring's
+# output is discarded by the blend, which uses the precise mask.
+LAMA_CONTEXT = 4
+# LAMA_SIDE: LaMa sees the whole photo, shrunk to this long side. On 1024 px
+# full-resolution tiles a wide hole leaves it no context and it answers with
+# blue-grey blobs (error in the hole 16.4, against 8.6 on the whole photo).
+# 1024 and 2016 measure about the same, 2016 with 1 GB more VRAM.
+LAMA_SIDE = 1512
 # BLEND_FEATHER_STRUCT: blend_masked ramps from original to LaMa INSIDE the
 # mask, so a large feather keeps a large fraction of the damaged content. With
 # feather=15 a 16-row MCU band kept ~43% of the placeholder; 6 keeps ~14%.
@@ -77,18 +79,8 @@ BLEND_FEATHER_STRUCT = 6
 THIN_STRIP_MAX_H = 48
 # BOUNDARY_ITERS: max detect+inpaint rounds of the post-inpaint boundary-match.
 BOUNDARY_ITERS = 3
-
-# --- FIX9: adaptive refinement tunables (single source of truth) ---
-# REFINE_PASSES: max refinement rounds over ALREADY-inpainted regions (pass 2/3
-# explicitly exclude those pixels, so residual artifacts inside them were only
-# reachable by re-running the whole pipeline, with a JPEG generation loss).
-REFINE_PASSES = 2
-# REFINE_DEV_THR: per-channel LAB distance from the 21x21 local median above
-# which a pixel inside the inpainted zone counts as residual artifact. Auto-
-# tightens (+6/+12/+20) when the mask would exceed 35% of the zone.
-REFINE_DEV_THR = 10
-# REFINE_MIN_PX: below this many residual pixels a refinement pass is a no-op.
-REFINE_MIN_PX = 400
+# BOUNDARY_MIN_PX: fewer new pixels than this are not worth another round.
+BOUNDARY_MIN_PX = 400
 print(f"\n{'='*60}")
 if DEVICE == "cuda":
     gpu_name = torch.cuda.get_device_name(0)
@@ -349,7 +341,7 @@ def rebuild_png(data: bytes) -> tuple[bytes, float, bool] | None:
 Seg = namedtuple("Seg", "marker start end bad")
 SOF_MARKERS = (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
 _MARK = re.compile(rb"\xff[\xc0-\xc7\xc9-\xcf\xd8-\xfe]")
-_ECS_END = re.compile(rb"\xff+[\xc4\xd9\xda\xdb\xdc\xdd\xe0-\xef\xfe]")
+_ECS_END = re.compile(rb"\xff+[\xc4\xd9\xda\xdb\xdd\xfe]")
 _RST = re.compile(rb"\xff[\xd0-\xd7]")
 _SOF_DIMS = re.compile(rb"\xff[\xc0-\xc2].{2}\x08(.{2})(.{2})[\x01\x03\x04]", re.S)
 STD_DHT = bytes.fromhex(
@@ -389,19 +381,12 @@ def undo_transport_damage(data: bytes) -> tuple[bytes, list[str]]:
     return data, notes
 
 def _libjpeg_check(data: bytes) -> tuple[bool, str]:
-    sys.stderr.flush()
-    saved = os.dup(2)
-    tmp = tempfile.TemporaryFile()
-    try:
-        os.dup2(tmp.fileno(), 2)
-        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    finally:
-        os.dup2(saved, 2)
-        os.close(saved)
-    tmp.seek(0)
-    text = tmp.read().decode("latin-1", "replace").strip()
-    tmp.close()
-    return img is not None, text
+    """Decode in a child process: libjpeg's warnings go to a stderr that os.dup2 cannot redirect on Windows."""
+    code = ("import sys, cv2, numpy as np; "
+            "sys.exit(cv2.imdecode(np.frombuffer(sys.stdin.buffer.read(), np.uint8), 1) is None)")
+    r = subprocess.run([sys.executable, "-c", code], input=data, capture_output=True, timeout=60,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return r.returncode == 0, r.stderr.decode("latin-1", "replace").strip()
 
 def _oracle_works() -> bool:
     if "ok" not in _oracle_state:
@@ -435,11 +420,26 @@ def _declared_area(data: bytes) -> int:
         best = max(best, int.from_bytes(m.group(1), "big") * int.from_bytes(m.group(2), "big"))
     return best
 
+def _is_segment(data: bytes, p: int) -> bool:
+    """True if the marker at `p` starts a well-formed DHT/SOS/DQT/DRI/COM segment.
+
+    Damaged entropy data contains random FF xx pairs that only look like markers."""
+    m, length = data[p + 1], int.from_bytes(data[p + 2:p + 4], "big")
+    if m == 0xDA: return p + 4 < len(data) and 1 <= data[p + 4] <= 4 and length == 6 + 2 * data[p + 4]
+    return m in (0xC4, 0xDB, 0xDD, 0xFE) and length >= 2 and data[p + 2 + length:p + 3 + length] == b"\xff"
+
 def _scan_end(data: bytes, start: int, baseline: bool) -> int:
     n = len(data)
     if not baseline:
-        e = _ECS_END.search(data, start)
-        return e.end() - 2 if e else n
+        first_eoi = None
+        for e in _ECS_END.finditer(data, start):
+            p = e.end() - 2
+            if data[p + 1] == 0xD9:
+                if not data[p + 2:p + 18].strip(b"\x00\xff"): return p
+                first_eoi = first_eoi or p
+            elif data.find(b"\xff\xd8\xff", first_eoi or p, p) >= 0: break   # already inside an appended JPEG
+            elif _is_segment(data, p): return p
+        return first_eoi or n
     last, pos = -1, start
     while True:
         p = data.find(b"\xff\xd9", pos)
@@ -569,6 +569,7 @@ class _BitW:
             self.n -= 8; b = (self.acc >> self.n) & 0xFF
             self.buf.append(b)
             if b == 0xFF: self.buf.append(0)
+        self.acc &= (1 << self.n) - 1       # written bits left here made each put slower than the last
     def flush(self):
         if self.n: self.put((1 << (8 - self.n)) - 1, 8 - self.n)
         return bytes(self.buf)
@@ -660,13 +661,14 @@ def _decode_coeffs(buf: bytes, n_mcus: int, blocks):
         mcus.append(mcu_data)
     return mcus, None
 
-def baseline_params(data: bytes, segs):
+def baseline_params(data: bytes, segs, dc_scan: bool = False):
+    """Headers and tables of the only scan; with dc_scan=True, of a progressive file's first DC scan."""
     sof = sos = None
     dht, qt, dri = {}, {}, 0
     for s in segs:
         if s.marker is None or s.marker == 0xD9: continue
         p, m = data[s.start + 4:s.end], s.marker
-        if m in (0xC0, 0xC1):
+        if m in ((0xC2,) if dc_scan else (0xC0, 0xC1)):
             if sof is not None: return None
             sof = p
         elif m in SOF_MARKERS: return None
@@ -687,19 +689,22 @@ def baseline_params(data: bytes, segs):
         elif m == 0xDA:
             if sos is not None: return None
             sos = p
+            if dc_scan: break
     if sof is None or sos is None or len(sof) < 6 or sof[0] != 8: return None
     h, w, nc = (sof[1] << 8) | sof[2], (sof[3] << 8) | sof[4], sof[5]
     if not (h and w and nc in (1, 3)) or len(sof) < 6 + 3 * nc: return None
     comps = {sof[6 + 3 * k]: (sof[7 + 3 * k] >> 4, sof[7 + 3 * k] & 15, sof[8 + 3 * k]) for k in range(nc)}
     ns = sos[0]
-    if ns != nc or len(sos) < 4 + 2 * ns or tuple(sos[1 + 2 * ns:4 + 2 * ns]) != (0, 63, 0): return None
+    if ns != nc or len(sos) < 4 + 2 * ns: return None
+    ss, se, approx = sos[1 + 2 * ns:4 + 2 * ns]
+    if (ss, se) != (0, 0 if dc_scan else 63) or approx >> 4 or (approx and not dc_scan): return None
     luts, blocks = {}, []
     for key in dht: luts[key] = _build_lookup(*dht[key])
     for ci in range(ns):
         cid, tdta = sos[1 + 2 * ci], sos[2 + 2 * ci]
         if cid not in comps or 0 in comps[cid][:2]: return None
         dct, act = luts.get((0, tdta >> 4)), luts.get((1, tdta & 15))
-        if dct is None or act is None: return None
+        if dct is None or (act is None and not dc_scan): return None
         q = qt.get(comps[cid][2]) or [1] * 64
         td, ta = tdta >> 4, tdta & 15
         blocks += [(dct, act, ci, q, 1024 // max(q[0], 1) + 2, td, ta)] * (comps[cid][0] * comps[cid][1] if ns > 1 else 1)
@@ -711,7 +716,7 @@ def baseline_params(data: bytes, segs):
         my = -(-h // (8 * vmax))
     else:
         mx, my = -(-w // 8), -(-h // 8)
-    return {"mcus": mx * my, "blocks": blocks, "ri": dri, "w": w, "h": h, "nc": nc, "mx": mx, "my": my, "hmax": hmax, "vmax": vmax, "dht": dht, "enc": _enc_tables(dht)}
+    return {"mcus": mx * my, "blocks": blocks, "ri": dri, "w": w, "h": h, "nc": nc, "mx": mx, "my": my, "hmax": hmax, "vmax": vmax, "dht": dht, "enc": _enc_tables(dht), "al": approx}
 
 def _decode_interval(buf: bytes, n_mcus: int, blocks, dc_jump_luma: int = 700, dc_jump_chroma: int = 350):
     nbits = len(buf) * 8
@@ -1385,18 +1390,494 @@ def repair_baseline_v2(data: bytes, segs, params, results, margin: int = 2):
 def repair_baseline(data: bytes, segs, params, results, margin: int = 2):
     return repair_baseline_v3(data, segs, params, results, margin)
 
+# --------------------------------------------------------------------------- A3) Binary Repair: JPEG Progressive
+
+# own DC table, all categories 0-11: interpolated values may need codes the file's table lacks
+DC_DHT = ([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], bytes(range(12)))
+# DC_TEAR: jump against the MCU row below (gray levels, luma + both chromas,
+# median over 24 MCUs) above which a DC run is garbage and not scene content.
+DC_TEAR = 90.0
+
+def strip_fake_markers(data: bytes, segs) -> bytes:
+    """Escape every FF inside the scans of a file without restart intervals.
+
+    There an unescaped FF xx is always damage, but the decoder takes it for a
+    marker: one bad byte was enough to open a whole photo as black."""
+    if any(s.marker == 0xDD for s in segs): return data
+    out = bytearray(data)
+    for s in segs:
+        if s.marker is None: out[s.start:s.end] = re.sub(rb"\xff[^\x00]", b"\xff\x00", data[s.start:s.end])
+    return bytes(out)
+
+def drop_broken_scans(data: bytes, segs) -> tuple[bytes, int]:
+    """Remove the scans whose Huffman table or header is unreadable; returns (data, how many).
+
+    The decoder gives up on the whole photo at the first one, but a progressive
+    scan only adds detail. A scan that refines a removed one must go too."""
+    sof = next((data[s.start + 4:s.end] for s in segs if s.marker == 0xC2), b"")
+    comps = {sof[i] for i in range(6, len(sof) - 2, 3)}
+    tables, level, cuts, dropped = set(), {}, [], 0
+    for i, s in enumerate(segs):
+        p = data[s.start + 4:s.end]
+        if i and segs[i - 1].end < s.start: cuts.append((segs[i - 1].end, s.start))     # junk between segments
+        if s.marker == 0xC4:
+            found, j = set(), 0
+            while j + 17 <= len(p):
+                bits = list(p[j + 1:j + 17])
+                vals = p[j + 17:j + 17 + sum(bits)]
+                if p[j] & 0xEC or len(vals) < sum(bits) or _build_lookup(bits, vals) is None: break
+                found.add(p[j])
+                j += 17 + len(vals)
+            if j < len(p):          # unknown which table it meant to replace: trust none
+                tables.clear()
+                cuts.append((s.start, s.end))
+            else: tables |= found
+        elif s.marker == 0xDA and i + 1 < len(segs) and segs[i + 1].marker is None:
+            n = p[0]
+            ids, sel, (ss, se, approx) = p[1:1 + 2 * n:2], p[2:2 + 2 * n:2], p[1 + 2 * n:4 + 2 * n]
+            ah, al = approx >> 4, approx & 15
+            ok = set(ids) <= comps and se < 64 and all(t & 0xCC == 0 for t in sel)
+            if ss == 0: ok = ok and se == 0 and (ah > 0 or all(t >> 4 in tables for t in sel))
+            else: ok = ok and ss <= se and n == 1 and 0x10 | sel[0] & 15 in tables
+            coefs = [(c, k) for c in ids for k in range(ss, se + 1)]
+            if ah and (ah != al + 1 or ss and any(level.get(c) != ah for c in coefs)): ok = False
+            if ok: level.update(dict.fromkeys(coefs, al))
+            else:
+                cuts.append((s.start, segs[i + 1].end))
+                dropped += 1
+    for a, b in reversed(cuts): data = data[:a] + data[b:]
+    return data, dropped
+
+def _dc_run(words, nbits, pos, blocks, dead=()):
+    """Decode DC-only MCUs from bit `pos`: (DC per block, start bits, end bit, ended exactly).
+
+    Exactly means on an MCU boundary with only 1-bit padding left. `dead` holds
+    MCU start bits already known to lead to a failure."""
+    pred, rows, starts = [0, 0, 0], [], []
+    while nbits - pos > 7:
+        if pos in dead: return rows, starts, pos, False
+        start, row = pos, []
+        for b in blocks:
+            v = b[0][(words[pos >> 3] >> (8 - (pos & 7))) & 0xFFFF]
+            s = v & 255
+            if not v or s > 11 or pos >= nbits: return rows, starts, start, False
+            pos += v >> 8
+            if s:
+                x = (words[pos >> 3] >> (24 - (pos & 7) - s)) & ((1 << s) - 1)
+                pos += s
+                pred[b[2]] += x if x >> (s - 1) else x - (1 << s) + 1
+            row.append(pred[b[2]])
+        if pos > nbits: return rows, starts, start, False
+        rows.append(row)
+        starts.append(start)
+    left = nbits - pos
+    return rows, starts, pos, (words[pos >> 3] >> (24 - (pos & 7) - left)) & ((1 << left) - 1) == (1 << left) - 1
+
+def _dc_tears(dc, mx, comp) -> np.ndarray:
+    """Per MCU: does the DC run tear against the MCU row below it?"""
+    if len(dc) <= mx: return np.zeros(0, bool)
+    v = np.abs(dc[mx:] - dc[:-mx])
+    v = sum(np.median(v[:, comp == c], 1) for c in np.unique(comp))
+    return np.array([np.median(v[max(0, j - 12):j + 12]) > DC_TEAR for j in range(len(v))], bool)
+
+def _common_jump(x) -> np.ndarray:
+    """Color jump (one row per column, one value per component) shared by most columns.
+
+    Columns whose content does not change agree on all components, +-6 gray levels."""
+    near = np.exp(-(((x[:, None] - x[None]) / 6.0) ** 2).sum(2))
+    w = near[near.sum(1).argmax()]
+    return w @ x / w.sum()
+
+def _dc_seam(dc, mx, missing, comp) -> int:
+    """MCU where a run that lost (or gained) `missing` MCUs jumps ahead, for runs that end well.
+
+    At the right place the MCUs after the jump, moved by `missing`, continue the
+    rows above up to a constant offset; left where they are, they do not."""
+    k = np.arange(mx)
+    above = k + missing - ((missing + k) // mx + 1) * mx     # last MCU before the seam, same column
+    gain = np.zeros(len(dc))
+    for c in np.unique(comp):
+        v = dc[:, comp == c].mean(1)
+        for m in range(mx, len(dc) - mx):
+            moved = v[m:m + mx] - v[m + above]
+            gain[m] += np.abs(v[m:m + mx] - v[m - mx:m]).sum() - np.abs(moved - np.median(moved)).sum()
+    return int(gain.argmax())
+
+def repair_dc_scan(data: bytes, segs):
+    """Rebuild the damaged first DC scan of a progressive JPEG.
+
+    Every DC value is a difference, so one error shifts the colors of all that
+    follows while the detail, stored in the other scans, stays good. The end of
+    the scan is a fixed point: the tail that decodes exactly up to it belongs to
+    the last MCUs. Its color offset comes from the rows above, the MCUs lost in
+    between are interpolated. Returns (data, params, first lost, end of lost),
+    or None if there is nothing to repair.
+    shortcut: one gap per file, a readable run between two damages counts as
+    lost; place it by row matching if photos with several damages matter."""
+    params = baseline_params(data, segs, dc_scan=True)
+    if params is None or params["ri"]: return None
+    i_ecs = next(i for i, s in enumerate(segs) if s.marker is None)
+    sos, ecs = segs[i_ecs - 1], segs[i_ecs]
+    buf = data[ecs.start:ecs.end].replace(b"\xff\x00", b"\xff")
+    words, nbits, blocks, total, mx = _bit_words(buf), len(buf) * 8, params["blocks"], params["mcus"], params["mx"]
+    head, starts, pos, exact = _dc_run(words, nbits, 0, blocks)
+    if (exact and len(head) == total) or len(head) < 2 * mx: return None   # healthy, or no reference rows for the tail
+    tail, synced = head if exact else [], exact      # an exact run with the wrong length recovered by itself
+    dead = set(starts)
+    for p in range(pos + 1, 0 if synced else nbits - 64):
+        if p in dead: continue
+        rows, starts, _end, exact = _dc_run(words, nbits, p, blocks, dead)
+        if exact:
+            tail = rows if len(rows) < total else []
+            break
+        dead.update(starts)
+
+    comp = np.array([b[2] for b in blocks])
+    scale = np.array([b[3][0] for b in blocks]) * (1 << params["al"]) / 8
+    head = np.array(head, float) * scale            # gray levels
+    tail = np.array(tail, float).reshape(-1, len(blocks)) * scale
+    # The decoder notices an error late, and a tail syncs a few MCUs after its
+    # start: from the gap outwards, drop MCUs until a whole row fits its neighbor.
+    # A tear as wide as the photo is a color offset: nothing beyond it is good.
+    def full_row(tear): return np.flatnonzero(np.convolve(tear, np.ones(mx), "valid") > mx - 0.5) if len(tear) >= mx else []
+    if synced:
+        a = _dc_seam(head, mx, total - len(head), comp)
+        cut = a + 4                                  # MCUs read before the run falls into step
+    else:
+        head = head[:total]
+        tear, a = _dc_tears(head, mx, comp), len(head) - mx
+        wide = full_row(tear)
+        if len(wide): a = int(wide[0])
+        while a > mx and tear[a - mx:a].any(): a += int(np.argmax(tear[a - mx:a])) - mx
+        a += mx
+        tear, cut = _dc_tears(tail, mx, comp), 0
+        wide = full_row(tear)
+        if len(wide): cut = int(wide[-1]) + mx
+        while tear[cut:cut + mx].any(): cut += int(np.flatnonzero(tear[cut:cut + mx])[-1]) + 1
+    b = max(a, total - len(tail) + cut)
+    dc = np.full((total, len(blocks)), np.nan)
+    dc[:a] = head[:a]
+    if total - b >= mx:
+        dc[b:] = tail[len(tail) - (total - b):]
+        grid, r = dc.reshape(-1, mx, len(blocks)), np.arange(total).reshape(-1, mx)
+        above = np.where(r < a, r, -1).max(0)            # last good MCU of each column before the gap
+        below = np.where(r >= b, r, total).min(0)        # first one after it
+        jump = dc[above] - dc[below]
+        jump = _common_jump(np.stack([jump[:, comp == c].mean(1) for c in np.unique(comp)], 1))
+        for c, shift in zip(np.unique(comp), jump):
+            k = comp == c
+            # a block mean outside 0..255 is impossible: across a wide gap this corrects the guess
+            lo, hi = np.percentile(dc[b:, k], (0.5, 99.5))
+            dc[b:, k] += np.clip(shift, -128 - lo, 127 - hi)
+    else:
+        b = total
+        grid = dc.reshape(-1, mx, len(blocks))
+    for col in range(mx):
+        for k in range(len(blocks)):
+            v = grid[:, col, k]
+            gap = np.isnan(v)
+            v[gap] = np.interp(np.flatnonzero(gap), np.flatnonzero(~gap), v[~gap])
+    lim = np.array([b[4] for b in blocks]) >> params["al"]
+    dc = np.clip(np.round(dc / scale), -lim, lim).astype(int)
+
+    enc, bw, pred = _enc_tables({0: DC_DHT})[0], _BitW(), [0, 0, 0]
+    for row in dc.tolist():
+        for c, v in zip(comp, row):
+            d, pred[c] = v - pred[c], v
+            s = abs(d).bit_length()
+            bw.put(*enc[s])
+            if s: bw.put(d if d > 0 else d + (1 << s) - 1, s)
+    body = b"".join(bytes([t, *DC_DHT[0]]) + DC_DHT[1] for t in sorted({b[5] for b in blocks}))
+    dht = b"\xff\xc4" + struct.pack(">H", len(body) + 2) + body
+    return data[:sos.start] + dht + data[sos.start:sos.end] + bw.flush() + data[ecs.end:], params, a, b
+
+# flat AC table: each (run, size) symbol takes 8 bits, so any coefficient can be written
+AC_DHT = ([0] * 7 + [162] + [0] * 8, bytes([r << 4 | s for r in range(16) for s in range(1, 11)] + [0, 0xF0]))
+
+def _ac_first(words, nbits, pos, tab, ss, se, dead=()):
+    """Decode a first AC scan from bit `pos`: ([(k, value)] per block, start bits, end bit, ended exactly)."""
+    out, starts = [], []
+    # a last short code may fit in the final byte: stop only on the 1-bit padding
+    while (left := nbits - pos) > 7 or (words[pos >> 3] >> (24 - (pos & 7) - left)) & ((1 << left) - 1) != (1 << left) - 1:
+        if pos in dead: return out, starts, pos, False
+        start, k, coefs, run = pos, ss, [], 1
+        while k <= se:
+            v = tab[(words[pos >> 3] >> (8 - (pos & 7))) & 0xFFFF]
+            r, s = (v & 255) >> 4, v & 15
+            if not v or pos >= nbits: return out, starts, start, False
+            pos += v >> 8
+            if s:
+                k += r
+                if k > se or s > 11: return out, starts, start, False
+                x = (words[pos >> 3] >> (24 - (pos & 7) - s)) & ((1 << s) - 1)
+                pos += s
+                coefs.append((k, x if x >> (s - 1) else x - (1 << s) + 1))
+                k += 1
+            elif r == 15: k += 16
+            else:                           # end of this block and of the next run - 1
+                run = (1 << r) + ((words[pos >> 3] >> (24 - (pos & 7) - r)) & ((1 << r) - 1))
+                pos += r
+                break
+        if pos > nbits: return out, starts, start, False
+        out.append(coefs)
+        out.extend([[]] * (run - 1))
+        starts.append(start)
+    return out, starts, pos, True
+
+def _ac_refine(words, nbits, pos, tab, ss, se, known, i, dead=(), ops=None):
+    """Decode a refinement scan from bit `pos`, the start of block `i`, to the last block.
+
+    It can be read only knowing which coefficients are already nonzero: `known`
+    lists them per block. Returns (block reached, (block, bit) states crossed,
+    ended exactly); `ops` collects (block, k, bit position, is new)."""
+    states, n = [], len(known)
+    while i < n:
+        if (i, pos) in dead: return i, states, False
+        states.append((i, pos))
+        ks, j, k, run = known[i], 0, ss, 0
+        while k <= se:
+            v = tab[(words[pos >> 3] >> (8 - (pos & 7))) & 0xFFFF]
+            r, s = (v & 255) >> 4, v & 15
+            if not v or s > 1 or pos >= nbits: return i, states, False
+            pos += v >> 8
+            if s:
+                sign = pos
+                pos += 1
+            elif r < 15:
+                run = (1 << r) + ((words[pos >> 3] >> (24 - (pos & 7) - r)) & ((1 << r) - 1))
+                pos += r
+                break
+            while True:                     # skip r zeros; each known coefficient on the way has one bit
+                if j < len(ks) and ks[j] == k:
+                    if ops is not None: ops.append((i, k, pos, False))
+                    pos += 1
+                    j += 1
+                elif r: r -= 1
+                else: break
+                k += 1
+                if k > se: return i, states, False
+            if s and ops is not None: ops.append((i, k, sign, True))
+            k += 1
+        if i + run > n: return i, states, False
+        for b in range(i, i + run):         # blocks closed by the run: only the bits of the known ones
+            rest = known[b][j:]
+            j = 0
+            if rest:
+                if ops is not None: ops.extend((b, k, pos + x, False) for x, k in enumerate(rest))
+                pos += len(rest)
+        i += run or 1
+        if pos > nbits: return i - 1, states, False
+    left = nbits - pos
+    return i, states, left < 8 and (words[pos >> 3] >> (24 - (pos & 7) - left)) & ((1 << left) - 1) == (1 << left) - 1
+
+def _ac_seam(blocks, slope, qx, qy, tab, ss, se) -> tuple[int, int]:
+    """(a, b): blocks[:a] are in place, blocks[b:] belong to the end of the photo, the rest is garbage.
+
+    Each block is scored by how well its number of coefficients and its slope fit
+    the DC slopes at its place, against what the decoder makes out of random bits."""
+    n, total = len(blocks), len(slope)
+    def log2(x): return np.minimum(np.log2(1 + np.abs(x).sum(1)).astype(int), 7)
+    def features(blks):
+        a = np.zeros((len(blks), 2))
+        for i, coefs in enumerate(blks):
+            for k, v in coefs[:2]:
+                if k < 3: a[i, k - 1] = v * (qx, qy)[k - 1]
+        return a, np.digitize([len(c) for c in blks], (1, 2, 3, 5, 9))
+    def look(f, pos): return log2(slope[pos]), log2(f[0] - slope[pos]) * 6 + f[1]
+    def table(c, f):
+        t = np.full((8, 48), 0.5)
+        np.add.at(t, (c, f), 1)
+        return np.log(t / t.sum(1, keepdims=True))
+    rng = np.random.default_rng(0)
+    words, noise, pos = _bit_words(rng.integers(0, 256, 6000, np.uint8).tobytes()), [], 0
+    while pos < 40000:
+        got, _, pos, _ = _ac_first(words, 48000, pos, tab, ss, se)
+        noise += got
+        pos += 1
+    garbage = features(noise * 8)
+    garbage = table(*look(garbage, rng.integers(0, total, len(garbage[1]))))
+    f, i = features(blocks), np.arange(n + 1)
+    head, tail = i[:-1], i[:-1] + total - n
+    head_at, tail_at = look(f, np.minimum(head, total - 1)), look(f, np.maximum(tail, 0))
+    a, b = n, 0
+    for _ in range(3):
+        score = table(*(np.r_[x[:a], y[b:]] for x, y in zip(head_at, tail_at))) - garbage
+        left = np.r_[0, np.cumsum(np.where(head < total, score[head_at], -50))]
+        right = np.r_[np.cumsum(np.where(tail >= 0, score[tail_at], -50)[::-1])[::-1], 0]
+        top = np.maximum.accumulate(right[::-1])[::-1]              # best tail starting at b or later
+        first = np.clip(np.maximum(i, i + n - total), 0, n)         # head and tail must not overlap
+        a = int((left + top[first] - 1e9 * (i + n - total > n)).argmax())
+        b = int(first[a] + right[first[a]:].argmax())
+    return a, b
+
+def _refine_seams(ops, known, reach) -> list[int]:
+    """Blocks where the new coefficients stop depending on the known ones: best guess on all blocks, on the last ones."""
+    new = np.bincount([o[0] for o in ops if o[3]], minlength=reach)[:reach].clip(max=7)
+    old = np.array([min(len(k), 15) for k in known[:reach]], int)
+    t = np.full((16, 8), 0.1)
+    np.add.at(t, (old, new), 1)
+    score = np.log(t / t.sum(1, keepdims=True)) - np.log(t.sum(0) / t.sum())
+    total, late = np.r_[0, np.cumsum(score[old, new])], max(0, reach - 1500)
+    return sorted({int(total.argmax()), late + int(total[late:].argmax())})
+
+def _refine_resync(words, nbits, tab, ss, se, known, a, b, pos):
+    """First (block, bit) found after the lost blocks a..b that decodes exactly to the end of the scan."""
+    n = len(known)
+    if b >= n: return None
+    used = np.cumsum([0.0] + [4 + 1.3 * len(k) for k in known[a:]])     # rough size of the blocks, scaled to the bits left
+    used *= (nbits - pos) / used[-1]
+    skip = int(used[b - a])
+    tries = [(range(b, min(n, b + 24)), range(pos, min(nbits - 8, pos + 3 * skip + 500)))] if b > a else []
+    for ahead in (128, 1024, 5000, 20000, 60000):       # the damage may be longer than it looks
+        p = pos + skip + ahead
+        mid = a + int(np.searchsorted(used, p - pos))
+        tries.append((sorted(range(max(b, mid - 600), min(n, mid + 600)), key=lambda i: abs(i - mid)), range(p, min(nbits - 100, p + 96))))
+    dead, budget = set(), 4_000_000                     # states to visit before giving up, some seconds
+    for blocks, bits in tries:
+        for i in blocks:
+            for p in bits:
+                if (i, p) in dead: continue
+                _, states, exact = _ac_refine(words, nbits, p, tab, ss, se, known, i, dead)
+                if exact: return i, p
+                dead.update(states)
+                budget -= len(states) + 1
+                if budget < 0: return None
+    return None
+
+def _encode_ac(coefs, cid) -> bytes:
+    """One AC scan (with its table) holding all the coefficients of a component."""
+    enc, bw = _enc_tables({0: AC_DHT})[0], _BitW()
+    rows, ks = np.nonzero(coefs[:, 1:])
+    vals = np.clip(coefs[rows, ks + 1], -1023, 1023).tolist()
+    ends, ks = np.searchsorted(rows, np.arange(len(coefs) + 1)).tolist(), (ks + 1).tolist()
+    for i in range(len(coefs)):
+        last = 0
+        for t in range(ends[i], ends[i + 1]):
+            run, v = ks[t] - last - 1, vals[t]
+            for _ in range(run >> 4): bw.put(*enc[0xF0])
+            s = abs(v).bit_length()
+            bw.put(*enc[(run & 15) << 4 | s])
+            bw.put(v if v > 0 else v + (1 << s) - 1, s)
+            last = ks[t]
+        if last < 63: bw.put(*enc[0])
+    body = b"\x10" + bytes(AC_DHT[0]) + AC_DHT[1]
+    return (b"\xff\xc4" + struct.pack(">H", len(body) + 2) + body
+            + b"\xff\xda\x00\x08\x01" + bytes([cid, 0, 1, 63, 0]) + bw.flush())
+
+def repair_ac_scans(data: bytes, segs):
+    """Put the detail of a progressive JPEG back in place after damage inside the AC scans.
+
+    A damaged scan falls into step again by itself, but with the wrong number of
+    blocks: all the detail after it lands on the wrong spot, as ghost edges.
+    The blocks after the seam are counted from the end of the photo; the garbage
+    in between becomes a smooth patch. The refinement scans are then read with
+    the corrected coefficients. Returns (data, share of detail blocks kept), or
+    None if no scan needs it.
+    shortcut: one gap per scan, what lies between two damages is dropped; split
+    the seam search if photos with several damages per scan matter."""
+    params = baseline_params(data, segs, dc_scan=True)
+    if params is None or params["ri"]: return None
+    sof = next(data[s.start + 4:s.end] for s in segs if s.marker == 0xC2)
+    mx, my, hmax, vmax = (params[k] for k in ("mx", "my", "hmax", "vmax"))
+    ecs = next(s for s in segs if s.marker is None)
+    buf = data[ecs.start:ecs.end].replace(b"\xff\x00", b"\xff")
+    dc = np.zeros((mx * my, len(params["blocks"])))
+    rows = _dc_run(_bit_words(buf), len(buf) * 8, 0, params["blocks"])[0][:mx * my]
+    if not rows: return None
+    dc[:len(rows)] = rows
+
+    tabs, scans = {}, []
+    for s, body in zip(segs, segs[1:]):
+        p = data[s.start + 4:s.end]
+        if s.marker == 0xC4:
+            while len(p) > 16:
+                n = 17 + sum(p[1:17])
+                tabs[p[0]] = _build_lookup(list(p[1:17]), p[17:n])
+                p = p[n:]
+        elif s.marker == 0xDA and body.marker is None and p[0] == 1 and p[3]:
+            scans.append((p[1], p[3], p[4], p[5] >> 4, p[5] & 15, tabs.get(0x10 | p[2] & 15), s.start, body))
+
+    first, cuts, added = 0, [], b""
+    for c in range(params["nc"]):
+        cid, h, v = sof[6 + 3 * c], sof[7 + 3 * c] >> 4, sof[7 + 3 * c] & 15
+        if params["nc"] == 1: h = v = hmax = vmax = 1
+        bw, bh = -(-params["w"] * h // (8 * hmax)), -(-params["h"] * v // (8 * vmax))
+        quant = params["blocks"][first][3]
+        grid = dc[:, first:first + h * v].reshape(my, mx, v, h).transpose(0, 2, 1, 3).reshape(my * v, mx * h)[:bh, :bw]
+        first += h * v
+        g = np.pad(grid * quant[0] * (1 << params["al"]), 1, mode="edge") * 36 / 256     # as in libjpeg's block smoothing
+        slope = np.stack([g[1:-1, :-2] - g[1:-1, 2:], g[:-2, 1:-1] - g[2:, 1:-1]], 2).reshape(-1, 2)
+
+        n, al = bw * bh, np.zeros(64, int)
+        coefs, smooth = np.zeros((n, 64), int), np.zeros(n, bool)
+        gap, damaged = None, False          # blocks whose nonzero coefficients are not known for sure
+        mine = [s for s in scans if s[0] == cid]
+        for _, ss, se, refine, al[ss:se + 1], tab, _, body in mine:
+            buf = data[body.start:body.end].replace(b"\xff\x00", b"\xff")
+            words, nbits, band = _bit_words(buf), len(buf) * 8, coefs[:, ss:se + 1]
+            if not refine:
+                blocks, starts, pos, exact = _ac_first(words, nbits, 0, tab, ss, se)
+                if not exact or len(blocks) != n:
+                    damaged, tail, dead = True, [], set(starts)
+                    for p in range(pos + 1, 0 if exact else nbits - 64):
+                        if p in dead: continue
+                        got, starts, _, ended = _ac_first(words, nbits, p, tab, ss, se, dead)
+                        if ended:
+                            tail = got
+                            break
+                        dead.update(starts)
+                    if not exact: blocks = blocks[:n] + tail[-n:]
+                    a, b = _ac_seam(blocks, slope, quant[1] << al[1], quant[2] << al[2], tab, ss, se)
+                    end = n - (len(blocks) - b)
+                    blocks = blocks[:a] + [[]] * (end - a) + blocks[b:]
+                    if ss == 1: smooth[a:end] = True
+                    gap = (min(a, gap[0]), max(end, gap[1])) if gap else (a, end)
+                for i, block in enumerate(blocks):
+                    for k, x in block: coefs[i, k] = x
+                continue
+            known = [[] for _ in range(n)]
+            for i, k in zip(*(x.tolist() for x in np.nonzero(band))): known[i].append(k + ss)
+            ops = []
+            reach, states, exact = _ac_refine(words, nbits, 0, tab, ss, se, known, 0, ops=ops)
+            if not exact:
+                damaged = True
+                if gap: tries = [gap if reach >= gap[0] else (max(0, reach - 64), gap[1])]
+                else: tries = [(m, m) for m in _refine_seams(ops, known, reach)]
+                for a, b in tries:
+                    pos = next((p for i, p in states if i >= a), states[-1][1])
+                    hit = _refine_resync(words, nbits, tab, ss, se, known, a, b, pos)
+                    if hit: break
+                ops = [o for o in ops if o[0] < a]
+                if hit: _ac_refine(words, nbits, hit[1], tab, ss, se, known, hit[0], ops=ops)
+                gap = (a, hit[0] if hit else n)
+            band *= 2
+            if ops:
+                i, k, at, new = np.array(ops).T
+                bit, new = np.unpackbits(np.frombuffer(buf + bytes(16), np.uint8))[at].astype(int), new == 1
+                coefs[i, k] += np.where(new, 2 * bit - 1, np.sign(coefs[i, k]) * bit)
+        if damaged:
+            coefs <<= al
+            coefs[smooth, 1:3] = np.round(slope[smooth] / quant[1:3])
+            cuts += [(s[6], s[7].end) for s in mine]
+            added += _encode_ac(coefs, cid)
+        if c == 0: lost = smooth.mean()
+    if not cuts: return None
+    end = max(s[7].end for s in scans)
+    data = data[:end] + added + data[end:]
+    for a, b in sorted(cuts, reverse=True): data = data[:a] + data[b:]
+    return data, 1 - lost
+
 # --------------------------------------------------------------------------- B) Pixel Reconstruction & Inpainting
 
-def _find_visual_glitches_safe(a: np.ndarray, force: bool = False, strict: bool = False) -> np.ndarray:
-    """Accurately detects visual defects (corrupted flat areas, decoder fills, neon glitches).
+def _find_visual_glitches_safe(a: np.ndarray, force: bool = False, black: bool = True) -> np.ndarray:
+    """Detects flat decoder fills (gray 128, black) by color and local variance.
 
-    With strict=True (used when the file shows no binary evidence of damage) the
-    thresholds tighten further: flat 128/0 fills have local variance near 0, while
-    any real photo texture keeps local variance well above 5.
+    Saturated flat colors and pure white count as damage only with force=True: on
+    healthy photos they are orange walls and lit screens, not glitches. Same for
+    black=False on fully decoded files, where flat black is dark clothes.
     """
     h, w, _ = a.shape
     gray = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
 
     # Local variance using a 15x15 window
     blur = cv2.blur(gray, (15, 15))
@@ -1404,30 +1885,26 @@ def _find_visual_glitches_safe(a: np.ndarray, force: bool = False, strict: bool 
     variance = np.maximum(0, sq_blur - blur**2)
 
     # 1. Indicator colors typical of decoder fills or stream corruption
-    gray_tol, black_max, fill_var, neon_s, neon_v, neon_var = (
-        (3, 2, 0.5, 220, 200, 10.0) if strict else (4, 3, 2.0, 200, 180, 40.0))
+    gray_tol, black_max, fill_var = (4, 3, 2.0) if force else (3, 2, 0.5)
     is_gray = (np.abs(a[:, :, 0].astype(int) - 128) < gray_tol) & \
               (np.abs(a[:, :, 1].astype(int) - 128) < gray_tol) & \
               (np.abs(a[:, :, 2].astype(int) - 128) < gray_tol)
     is_black = (a[:, :, 0] < black_max) & (a[:, :, 1] < black_max) & (a[:, :, 2] < black_max)
-    is_neon = (hsv[:, :, 1] > neon_s) & (hsv[:, :, 2] > neon_v)
-
-    # Defect: flat fills OR noisy saturated desync spikes
-    damage = (((is_gray | is_black) & (variance < fill_var)) | (is_neon & (variance < neon_var))).astype(np.uint8) * 255
+    damage = ((is_gray | (is_black & (black or force))) & (variance < fill_var)).astype(np.uint8) * 255
     if force:
+        hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
+        is_neon = (hsv[:, :, 1] > 200) & (hsv[:, :, 2] > 180)
+        damage = np.maximum(damage, (is_neon & (variance < 40.0)).astype(np.uint8) * 255)
         is_white = (a[:, :, 0] > 248) & (a[:, :, 1] > 248) & (a[:, :, 2] > 248)
         damage = np.maximum(damage, (is_white & (variance < 5.0)).astype(np.uint8) * 255)
 
     # 2. Morphological cleanup: 3x3 kernel preserves thin structures
     damage = cv2.morphologyEx(damage, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(damage, connectivity=8)
-    filtered = np.zeros_like(damage)
-    for i in range(1, num_labels):
-        area = stats[i, cv2.CC_STAT_AREA]
-        bw = stats[i, cv2.CC_STAT_WIDTH]
-        bh = stats[i, cv2.CC_STAT_HEIGHT]
-        if area > 40 or (max(bw, bh) > 30 and min(bw, bh) <= 8):
-            filtered[labels == i] = 255
+    area, bw, bh = (stats[:, k] for k in (cv2.CC_STAT_AREA, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+    keep = (area > 40) | ((np.maximum(bw, bh) > 30) & (np.minimum(bw, bh) <= 8))
+    keep[0] = False   # background
+    filtered = keep[labels].astype(np.uint8) * 255
 
     # 3. Generous dilation (19x19 ellipse, ~9px radius)
     dilated = cv2.dilate(filtered, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
@@ -1435,8 +1912,7 @@ def _find_visual_glitches_safe(a: np.ndarray, force: bool = False, strict: bool 
 
 def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
                    max_band: int = 40, grow: float = 0.03,
-                   roi: np.ndarray | None = None, grid: int = 16,
-                   budget: float = 0.06) -> np.ndarray:
+                   grid: int = 16, budget: float = 0.06) -> np.ndarray:
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.int16)
     h, w = lab.shape[:2]
     sh = (8, 16, 20, 24, 28)
@@ -1444,16 +1920,9 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
     dn = np.median(np.stack([np.roll(lab, -s, 0) for s in sh]), 0)
     dev = np.minimum(np.abs(lab - up).max(2), np.abs(lab - dn).max(2))
     cand = (dev > thr).astype(np.uint8)
-    if roi is not None:
-        # ROI gates at band level (not per pixel): damaged rows keep their
-        # out-of-ROI streak columns detectable, e.g. the unmasked head part of
-        # a partially resynced interval.
-        row_hit = (roi > 0).any(axis=1)
-        cand = cand * row_hit[:, None].astype(np.uint8)
     frac = cand.mean(1)
     core, edge = frac > min_frac, frac > grow
     mask = np.zeros((h, w), np.uint8)
-    extra = np.zeros((h, w), np.uint8)
     y = 0
     while y < h:
         if not core[y]:
@@ -1467,75 +1936,16 @@ def mask_row_bands(rgb: np.ndarray, thr: int = 12, min_frac: float = 0.10,
         # allineamento griglia MCU: bordo entro 3 px da multiplo di grid
         aligned = ((y1 % grid <= 3) or (grid - y1 % grid <= 3) or
                    (y2 % grid <= 3) or (grid - y2 % grid <= 3))
-        # FIX10: the cumulative MCU-row deficit shifts damage bands off the
-        # 16-px grid (measured on IMG_3325: every rejected band starts at
-        # y1%16==4, peak frac up to 0.95). Inside damaged neighborhoods (ROI
-        # derived from the structural mask) a misaligned band with strong row
-        # evidence (peak frac > 0.25) is masked anyway; without a ROI the
-        # alignment rule is unchanged, so intact images are unaffected. The
-        # extras are kept OUT of the budget recursion: letting them inflate
-        # the pass-1 mask would raise thr globally and erase the fix.
-        strong = (roi is not None and roi[y1:y2 + 1].any()
-                  and frac[y1:y2 + 1].max() > 0.25)
-        if band_h <= max_band:
-            if aligned:
-                mask[y1:y2 + 1] = cand[y1:y2 + 1] * 255   # niente fill first→last
-            elif strong:
-                band = cand[y1:y2 + 1]
-                # FIX11: a speckled extras mask leaves damaged-but-subthreshold
-                # pixels inside the band as trusted LaMa context. Measured on
-                # IMG_3325 band 2868-2940 (v9): 68% of the band was unmasked and
-                # LaMa re-synthesized stripes into 76% of its own fill there.
-                # Solidify horizontally: full band rows over columns with band
-                # evidence (>=2 px), closing gaps up to one MCU width, so LaMa
-                # synthesizes from healthy rows above/below instead of from the
-                # striped band itself. The aligned path is deliberately left
-                # speckled: solidifying it would inflate the budgeted mask and
-                # trigger the global thr auto-tightening (the fix10 lesson).
-                colsup = (band.sum(axis=0) >= 2).astype(np.uint8)[None, :]
-                colsup = cv2.morphologyEx(
-                    colsup, cv2.MORPH_CLOSE,
-                    np.ones((1, 2 * grid + 1), np.uint8))
-                solid = np.repeat(colsup, band.shape[0], axis=0)
-                extra[y1:y2 + 1] = np.maximum(band, solid) * 255
+        if band_h <= max_band and aligned:
+            mask[y1:y2 + 1] = cand[y1:y2 + 1] * 255   # niente fill first→last
         # bande alte (>max_band) scartate: sono texture, non glitch
         y = y2 + 1
     mask[:20] = 0; mask[-20:] = 0
     mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
-    extra = cv2.dilate(extra, np.ones((5, 5), np.uint8))
-    extra[:20] = 0; extra[-20:] = 0
-    # auto-tightening se supera il budget (sulla parte strict)
+    # auto-tightening se supera il budget
     if mask.mean() / 255 > budget and thr < 40:
-        base = mask_row_bands(rgb, thr + 6, min_frac * 1.6, max_band, grow, roi, grid, budget)
-        return np.maximum(base, extra)
-    return np.maximum(mask, extra)
-
-def mask_bad_blocks(rgb, mcu=16, k=7.5, roi=None, budget=0.06):
-    ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.float32)
-    H, W = ycc.shape[:2]
-    ny, nx = (H + mcu - 1) // mcu, (W + mcu - 1) // mcu
-    pad = np.pad(ycc, ((0, ny*mcu-H), (0, nx*mcu-W), (0, 0)), mode='edge')
-    blk = pad.reshape(ny, mcu, nx, mcu, 3).mean(axis=(1, 3))
-    med = cv2.medianBlur(blk, 5)
-    dev = np.abs(blk - med)
-    scale = np.median(dev, axis=(0, 1)) * 1.4826 + 1e-3
-    z = dev / scale
-    score = np.maximum(np.maximum(z[..., 1], z[..., 2]), z[..., 0] / 1.5)
-    rp_max = None
-    if roi is not None:
-        rp = np.pad(roi, ((0, ny*mcu-H), (0, nx*mcu-W)), mode='edge')
-        rp_max = rp.reshape(ny, mcu, nx, mcu).max(axis=(1, 3)) > 0
-        score = np.where(rp_max, score, 0.0)
-    bad = score > k
-    if bad.mean() > budget:
-        # Keep only the most anomalous blocks within budget instead of dropping all
-        flat = score[bad]
-        if flat.size == 0:
-            return np.zeros((H, W), np.uint8)
-        thr_b = float(np.quantile(score.ravel(), max(0.0, 1.0 - budget)))
-        bad = score >= max(k, thr_b)
-    m = np.repeat(np.repeat(bad, mcu, 0), mcu, 1)[:H, :W].astype(np.uint8) * 255
-    return cv2.dilate(m, np.ones((5, 5), np.uint8))
+        return mask_row_bands(rgb, thr + 6, min_frac * 1.6, max_band, grow, grid, budget)
+    return mask
 
 def mask_chroma_spots(rgb: np.ndarray, thr: int = 45, sat_min: int = 150,
                       max_area: int = 60, max_total: float = 0.0005) -> np.ndarray:
@@ -1545,14 +1955,11 @@ def mask_chroma_spots(rgb: np.ndarray, thr: int = 45, sat_min: int = 150,
     sat = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 1]
     cand = ((dev > thr) & (sat > sat_min)).astype(np.uint8) * 255
     n, cc, stats, _ = cv2.connectedComponentsWithStats(cand, 8)
-    out = np.zeros_like(cand); tot = 0
-    for i in range(1, n):
-        a = stats[i, cv2.CC_STAT_AREA]
-        if a <= max_area:
-            out[cc == i] = 255; tot += a
-    if tot > max_total * rgb.shape[0] * rgb.shape[1]:
+    small = stats[:, cv2.CC_STAT_AREA] <= max_area
+    small[0] = False   # background
+    if stats[small, cv2.CC_STAT_AREA].sum() > max_total * rgb.shape[0] * rgb.shape[1]:
         return np.zeros_like(cand)   # troppi "spots" = texture reale: skip
-    return cv2.dilate(out, np.ones((3, 3), np.uint8))
+    return cv2.dilate(small[cc].astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
 
 def neon_score(rgb: np.ndarray) -> int:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
@@ -1890,72 +2297,18 @@ def _structural_mask_from_intervals(im: Image.Image, bad, params: dict) -> np.nd
     mx = params.get("mx", (im.size[0] + 8 * params.get("hmax", 2) - 1) // (8 * params.get("hmax", 2)))
     return mask_from_lost(im.size[0], im.size[1], params, bad, ri, mx)
 
-def lama_inpaint_tiled(lama, rgb: np.ndarray, mask: np.ndarray, tile_size: int = 1024, overlap: int = 256,
-                       context: int = LAMA_CONTEXT) -> np.ndarray:
-    if lama is None or mask.max() == 0:
-        return rgb.copy()
-    h, w = rgb.shape[:2]
-    # Context dilation: LaMa must not treat undetected damaged pixels as
-    # trusted context, and narrow strips give it no room to synthesize.
-    if context > 0:
-        mask_in = cv2.dilate(mask, np.ones((2 * context + 1, 2 * context + 1), np.uint8))
-    else:
-        mask_in = mask
-    if h <= tile_size and w <= tile_size:
-        rec = lama(Image.fromarray(rgb), Image.fromarray(mask_in))
-        return np.array(rec)
-
-    def _slices(length: int, tlen: int, ov: int) -> list[tuple[int, int]]:
-        if length <= tlen: return [(0, length)]
-        step = max(32, tlen - ov)
-        out = []
-        pos = 0
-        while pos + tlen < length:
-            out.append((pos, pos + tlen))
-            pos += step
-        out.append((length - tlen, length))
-        return out
-
-    y_slices = _slices(h, tile_size, overlap)
-    x_slices = _slices(w, tile_size, overlap)
-
-    accum_img = np.zeros((h, w, 3), dtype=np.float32)
-    accum_weight = np.zeros((h, w), dtype=np.float32)
-
-    for y1, y2 in y_slices:
-        for x1, x2 in x_slices:
-            tile_mask = mask_in[y1:y2, x1:x2]
-            if tile_mask.max() == 0:
-                continue
-
-            th, tw = y2 - y1, x2 - x1
-            wy = np.ones(th, dtype=np.float32)
-            wx = np.ones(tw, dtype=np.float32)
-            ry = min(overlap // 2, th // 4)
-            rx = min(overlap // 2, tw // 4)
-            if y1 > 0 and ry > 0: wy[:ry] = np.linspace(0.01, 1.0, ry)
-            if y2 < h and ry > 0: wy[-ry:] = np.linspace(1.0, 0.01, ry)
-            if x1 > 0 and rx > 0: wx[:rx] = np.linspace(0.01, 1.0, rx)
-            if x2 < w and rx > 0: wx[-rx:] = np.linspace(1.0, 0.01, rx)
-            weight = wy[:, None] * wx[None, :]
-
-            tile_rgb = rgb[y1:y2, x1:x2]
-            rec_tile = lama(Image.fromarray(tile_rgb), Image.fromarray(tile_mask))
-            rec_np = np.array(rec_tile, dtype=np.float32)
-            if rec_np.shape[:2] != (th, tw):
-                rec_np = cv2.resize(rec_np, (tw, th), interpolation=cv2.INTER_LANCZOS4)
-
-            accum_img[y1:y2, x1:x2] += rec_np * weight[..., None]
-            accum_weight[y1:y2, x1:x2] += weight
-
-    inpainted = rgb.copy().astype(np.float32)
-    has_w = accum_weight > 0
-    inpainted[has_w] = accum_img[has_w] / accum_weight[has_w, None]
-    return np.clip(inpainted, 0, 255).astype(np.uint8)
-
-def lama_inpaint_hybrid(lama, rgb: np.ndarray, mask: np.ndarray, tile: int = 1024, overlap: int = 256, gmax: int = 1536,
-                        context: int = LAMA_CONTEXT) -> np.ndarray:
-    return lama_inpaint_tiled(lama, rgb, mask, tile, overlap, context)
+def lama_inpaint(lama, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """One LaMa call on the whole photo, shrunk to LAMA_SIDE if larger."""
+    h, w = mask.shape
+    s = min(1.0, LAMA_SIDE / max(h, w))
+    size = (round(w * s), round(h * s))
+    known = (cv2.dilate(mask, np.ones((2 * LAMA_CONTEXT + 1,) * 2, np.uint8)) == 0).astype(np.float32)
+    # average only the healthy pixels, or the shrink smears garbage over the hole's edge
+    weight = cv2.resize(known, size, interpolation=cv2.INTER_AREA)
+    small = cv2.resize(rgb * known[..., None], size, interpolation=cv2.INTER_AREA) / np.maximum(weight, 1e-3)[..., None]
+    out = np.array(lama(Image.fromarray(np.clip(small, 0, 255).astype(np.uint8)),
+                        Image.fromarray(((weight < 0.5) * 255).astype(np.uint8))))[:size[1], :size[0]]
+    return out if s == 1.0 else cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
 
 from photorepair_extras import restore_faces_selective
 
@@ -2023,117 +2376,15 @@ def blend_masked(orig: Image.Image, new: Image.Image, mask_np: np.ndarray, feath
     res = o * (1.0 - m) + n * m
     return Image.fromarray(np.clip(res, 0, 255).astype(np.uint8))
 
-def _residual_anomaly_mask(rgb: np.ndarray, zone: np.ndarray, thr: int = REFINE_DEV_THR,
-                           min_area: int = 60, budget: float = 0.35) -> np.ndarray:
-    """FIX9: adaptive residual mask for the refinement pass.
-
-    Flags pixels inside `zone` (already inpainted) whose per-channel LAB
-    distance from the local expected distribution (21x21 median) exceeds
-    `thr`. Components smaller than `min_area` px are texture/noise and are
-    dropped; if the mask would cover more than `budget` of the zone the
-    threshold tightens adaptively (mirrors mask_row_bands). The mask is
-    clipped to `zone`: healthy pixels can never enter it by construction."""
-    zone = zone.astype(bool)
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    med = cv2.medianBlur(lab, 21)
-    dev = np.abs(lab.astype(np.int16) - med.astype(np.int16)).max(2)
-    zm = zone.mean()
-    for t in (thr, thr + 6, thr + 12, thr + 20):
-        m = ((dev > t) & zone).astype(np.uint8)
-        if zm <= 0 or m.mean() / zm <= budget:
-            break
-    n, cc, stats, _ = cv2.connectedComponentsWithStats(m, 8)
-    out = np.zeros_like(m)
-    for i in range(1, n):
-        if stats[i, cv2.CC_STAT_AREA] >= min_area:
-            out[cc == i] = 255
-    return cv2.dilate(out, np.ones((5, 5), np.uint8)) * zone.astype(np.uint8)
-
-def _zone_quality(rgb: np.ndarray, zone: np.ndarray) -> float:
-    """FIX9: robust quality index for the refinement loop.
-
-    Median |Laplacian| over the zone. Median (not mean: artifacts are sparse
-    and high-contrast, so they inflate the mean and their legitimate removal
-    would look like a quality DROP) is insensitive to localized artifacts as
-    long as they cover less than half the zone; the mask budget (35%) keeps
-    that invariant."""
-    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    lap = np.abs(cv2.Laplacian(g, cv2.CV_32F))
-    vals = lap[zone]
-    return float(np.median(vals)) if vals.size else 0.0
-
-def refine_residuals(lama, rgb: np.ndarray, zone: np.ndarray, error_log: list,
-                     max_passes: int = REFINE_PASSES) -> np.ndarray:
-    """FIX9: light adaptive refinement over already-inpainted regions only.
-
-    Pass 2/3 exclude pixels that were already inpainted, so residual artifacts
-    inside those regions were only reachable by re-running the whole pipeline
-    (with a JPEG generation loss). This pass re-detects them in place with an
-    adaptive statistical mask (_residual_anomaly_mask) and re-runs LaMa on
-    those pixels only, with a tight 3px blend. Stop criteria (automatic):
-      - a pass is rejected by the neon/detail guard (_guarded),
-      - the robust zone quality index (_zone_quality) worsens by >30%,
-      - the residual count does not decrease vs the previous pass (no gain),
-      - a pass changes less than 0.1% of the image,
-      - fewer than REFINE_MIN_PX residual pixels remain, or max_passes.
-    Healthy pixels outside `zone` are never modified (mask clipped to zone)."""
-    if lama is None or zone is None or not zone.any():
-        return rgb
-    zone = cv2.dilate(zone.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
-    out = np.asarray(rgb).copy()
-    done = np.zeros(out.shape[:2], bool)
-    prev_px = None
-    for p in range(max_passes):
-        m = _residual_anomaly_mask(out, zone & ~done)
-        n_px = int((m > 0).sum())
-        if n_px < REFINE_MIN_PX:
-            error_log.append(f"rifinitura {p + 1}: residui {n_px} px sotto soglia "
-                             f"({REFINE_MIN_PX}) - skip")
-            break
-        if prev_px is not None and n_px >= prev_px:
-            error_log.append(f"rifinitura {p + 1}: stop, nessun guadagno "
-                             f"(residui {n_px} >= {prev_px} della passata precedente)")
-            break
-        prev_px = n_px
-        q_before = _zone_quality(out, zone)
-
-        def _do(r, _m=m):
-            inp = lama_inpaint_tiled(lama, r, _m)
-            return np.array(blend_masked(Image.fromarray(r), Image.fromarray(inp),
-                                         _m, feather=3).convert("RGB"))
-
-        hc = (zone & (m == 0)).astype(np.uint8)
-        hc = cv2.erode(hc, np.ones((9, 9), np.uint8)).astype(bool)
-        nxt = _guarded((out, _do), f"rifinitura {p + 1}", error_log,
-                       healthy=hc if hc.any() else None)
-        q_after = _zone_quality(nxt, zone)
-        changed = float((np.abs(nxt.astype(np.int16) - out.astype(np.int16)).max(2) > 2).mean())
-        error_log.append(f"rifinitura {p + 1}: {n_px} px residui, changed {changed:.2%}, "
-                         f"quality zona {q_before:.2f}->{q_after:.2f}")
-        if np.array_equal(nxt, out):
-            break
-        if q_before > 0 and q_after < 0.7 * q_before:
-            error_log.append(f"rifinitura {p + 1}: SCARTATO over-smoothing "
-                             f"(quality zona {q_before:.2f}->{q_after:.2f})")
-            break
-        out = nxt
-        done |= (m > 0)
-        if changed < 0.001:
-            break
-    return out
-
 def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = None,
                        report=None, force=False, visual=True, ref_path=None,
-                       mcu_grid: int = 16, rows_per_interval: int = 1, evidence: bool = False,
+                       mcu_grid: int = 16, rows_per_interval: int = 1, incomplete: bool = False,
                        bad=None, params: dict | None = None):
     if cv2 is None: return None
     rep = report or (lambda frac, msg: None)
     
-    # Without binary evidence or force the visual detection runs in strict mode:
-    # decoder fills have local variance near 0, healthy photo texture stays above 5.
-    strict_visual = visual and not (force or evidence or
-                                    (structural_mask is not None and structural_mask.any()))
-    
+    lost = structural_mask is not None and structural_mask.any()
+
     alpha = im.getchannel("A") if "A" in im.getbands() else None
     im = im.convert("RGB")
     rgb = np.array(im)
@@ -2142,7 +2393,7 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
     rep(0.10, "analyzing image for visual and structural defects")
 
     # FIX4: DC drift pixel-domain — rimuove bande velate alla fonte, solo se c'è danno strutturale accertato
-    if visual and structural_mask is not None and structural_mask.any():
+    if visual and lost:
         rgb = fix_interval_dc(rgb, mcu_h=mcu_grid, damage_mask=structural_mask,
                               rows_per_interval=rows_per_interval)
         im = Image.fromarray(rgb)
@@ -2151,27 +2402,17 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
     if structural_mask is not None:
         mask_combined = np.maximum(mask_combined, structural_mask)
         
-    vis_mask = None
-    if visual:
-        vis_mask = _find_visual_glitches_safe(rgb, force=force, strict=strict_visual)
-        mask_combined = np.maximum(mask_combined, vis_mask)
-
     error_log = []
-
-    # FIX2: ROI = dilazione della maschera strutturale; grid MCU dal bitstream
-    roi = None
-    if structural_mask is not None and structural_mask.any():
-        roi = cv2.dilate(structural_mask, np.ones((33, 33), np.uint8))
-
-    glitch = mask_row_bands(rgb, roi=roi, grid=mcu_grid) if visual else np.zeros((h, w), dtype=np.uint8)
-    if glitch.any():
-        mask_combined = np.maximum(mask_combined, glitch)
-        error_log.append(f"maschera righe: {int((glitch > 0).sum())} pixel")
-
-    blocks_m = mask_bad_blocks(rgb, mcu=mcu_grid, roi=roi) if visual else np.zeros((h, w), dtype=np.uint8)
-    if blocks_m.any():
-        mask_combined = np.maximum(mask_combined, blocks_m)
-        error_log.append(f"maschera blocchi: {int((blocks_m > 0).sum())} pixel")
+    glitch = np.zeros((h, w), dtype=np.uint8)
+    # When the bitstream says which MCUs are lost, guessing from the pixels only
+    # erases healthy content: on IMG_3198 3% was lost and 45% got masked.
+    if visual and not lost:
+        mask_combined = np.maximum(mask_combined, _find_visual_glitches_safe(rgb, force=force, black=incomplete))
+        if force:
+            glitch = mask_row_bands(rgb, grid=mcu_grid)
+            error_log.append(f"maschera righe: {int((glitch > 0).sum())} pixel")
+    mask_base = mask_combined
+    mask_combined = np.maximum(mask_combined, glitch)
 
     if mask_combined.max() == 0:
         return None
@@ -2179,103 +2420,25 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
     total_hole_ratio = np.count_nonzero(mask_combined) / mask_combined.size
     healthy = mask_combined == 0   # zone sane per detail_score
 
-    engine = "OpenCV"
-    res = None
-
-    rep(0.30, "running tiled AI reconstruction (LaMa)...")
+    rep(0.30, "running AI reconstruction (LaMa)...")
     lama = _get_lama()
-    
+
+    inpainted = None
     if lama is not None:
         try:
-            rep(0.40, "running LaMa hybrid inpainting at native resolution...")
-            error_log.append(f"LaMa: mask context +{LAMA_CONTEXT}px, structural blend feather {BLEND_FEATHER_STRUCT}px")
-            inpainted_np = lama_inpaint_hybrid(lama, rgb, mask_combined)
-            inpainted_np = fill_thin_strips(rgb, inpainted_np, mask_combined)
-            inpainted_img = Image.fromarray(inpainted_np)
-            mask_base = np.maximum(structural_mask if structural_mask is not None else 0,
-                                   vis_mask if vis_mask is not None else 0)
-            if blocks_m is not None and blocks_m.any():
-                mask_base = np.maximum(mask_base, blocks_m)
-            if mask_base.any():
-                res = blend_masked(im, inpainted_img, mask_base, feather=BLEND_FEATHER_STRUCT)
-            else:
-                res = im
-            if glitch.any():
-                res = blend_masked(res, inpainted_img, glitch, feather=3)
-
-            already_inpainted = (mask_combined > 0).copy()
-            # Pass 2/3: re-detect stripes (guarded on neon + detail con insieme dinamico)
-            if visual:
-                before_pass = None   # frame state before the previous pass
-                for pass_idx in range(2):
-                    rgb_cur = np.array(res.convert("RGB"))
-                    if before_pass is not None:
-                        _da = np.abs(rgb_cur.astype(np.int16) - before_pass.astype(np.int16))
-                        _changed = float((_da.max(axis=2) > 2).mean())
-                        before_pass = None
-                        if _changed < 0.05:
-                            # Previous pass changed almost nothing: further passes
-                            # would burn a full LaMa run for no visible gain.
-                            error_log.append(
-                                f"pass {pass_idx + 2} skipped: previous pass changed "
-                                f"only {_changed:.2%} of pixels")
-                            break
-                    again = mask_row_bands(rgb_cur, roi=roi, grid=mcu_grid)
-                    again[already_inpainted] = 0
-                    if (again > 0).mean() < 0.0005:
-                        break
-                    error_log.append(f"pass {pass_idx+2} righe residue: {int((again > 0).sum())} pixel")
-                    before_pass = rgb_cur
-                    def _do_pass(r, _again=again, _lama=lama):
-                        return np.array(blend_masked(Image.fromarray(r),
-                                        Image.fromarray(lama_inpaint_tiled(_lama, r, _again)),
-                                        _again, feather=3).convert("RGB"))
-                    hc = ((mask_combined == 0) & (again == 0)).astype(np.uint8)
-                    hc = cv2.erode(hc, np.ones((9, 9), np.uint8)).astype(bool)
-                    rgb_cur = _guarded((rgb_cur, _do_pass), f"pass{pass_idx+2}", error_log,
-                                       healthy=hc)
-                    already_inpainted |= (again > 0)
-                    res = Image.fromarray(rgb_cur)
-
+            inpainted = fill_thin_strips(rgb, lama_inpaint(lama, rgb, mask_combined), mask_combined)
             engine = f"LaMa (GPU {DEVICE.upper()})"
         except Exception as e:
+            lama = None
             error_log.append(f"LaMa failed: {e}")
             traceback.print_exc()
-
-    if res is None:
+    if inpainted is None:
         rep(0.60, "OpenCV inpainting fallback...")
-        repaired = cv2.inpaint(rgb, mask_combined, 5, cv2.INPAINT_TELEA)
-        repaired_img = Image.fromarray(repaired)
-        mask_base = np.maximum(structural_mask if structural_mask is not None else 0,
-                               vis_mask if vis_mask is not None else 0)
-        if blocks_m is not None and blocks_m.any():
-            mask_base = np.maximum(mask_base, blocks_m)
-        if mask_base.any():
-            res = blend_masked(im, repaired_img, mask_base, feather=BLEND_FEATHER_STRUCT)
-        else:
-            res = im
-        if glitch.any():
-            res = blend_masked(res, repaired_img, glitch, feather=3)
+        inpainted = cv2.inpaint(rgb, mask_combined, 5, cv2.INPAINT_TELEA)
         engine = "OpenCV (fallback)"
-
-    # FIX5: cleanup bande PRIMA di GFPGAN (non sovrascrivere volti restaurati)
-    if visual:
-        rgb_out = np.array(res.convert("RGB"))
-        bands = mask_row_bands(rgb_out, roi=roi, grid=mcu_grid)
-        if 'already_inpainted' in locals():
-            bands[already_inpainted] = 0
-        if bands.any():
-            def _do_bands(r, _b=bands):
-                inp = (lama_inpaint_tiled(lama, r, _b, 768, 192)
-                       if lama is not None else cv2.inpaint(r, _b, 3, cv2.INPAINT_TELEA))
-                return np.array(blend_masked(Image.fromarray(r), Image.fromarray(inp),
-                                             _b, feather=3).convert("RGB"))
-            hc_b = ((mask_combined == 0) & (bands == 0)).astype(np.uint8)
-            hc_b = cv2.erode(hc_b, np.ones((9, 9), np.uint8)).astype(bool)
-            rgb_out = _guarded((rgb_out, _do_bands), "cleanup-bande", error_log, healthy=hc_b)
-            if 'already_inpainted' in locals():
-                already_inpainted |= (bands > 0)
-            res = Image.fromarray(rgb_out)
+    res = blend_masked(im, Image.fromarray(inpainted), mask_base, feather=BLEND_FEATHER_STRUCT) if mask_base.any() else im
+    if glitch.any():
+        res = blend_masked(res, Image.fromarray(inpainted), glitch, feather=3)
 
     # Iterated boundary-match: before inpainting, an MCU next to a lost row can
     # only be checked against one side (2x threshold, no isolated hits), so
@@ -2283,18 +2446,17 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
     # Once LaMa filled the lost rows both sides exist: re-check the damaged
     # intervals on the reconstructed image, inpaint new hits, repeat until
     # nothing new is found. Never re-flags already inpainted pixels.
-    if (visual and lama is not None and bad and params is not None
-            and 'already_inpainted' in locals()):
+    if visual and lama is not None and bad and params is not None:
         for it in range(BOUNDARY_ITERS):
             rgb_out = np.array(res.convert("RGB"))
             m_new, _n = mask_boundary_mismatch(Image.fromarray(rgb_out), bad, None, params)
             if m_new is None:
                 break
-            m_new[already_inpainted] = 0
-            if int((m_new > 0).sum()) < REFINE_MIN_PX:
+            m_new[mask_combined > 0] = 0
+            if int((m_new > 0).sum()) < BOUNDARY_MIN_PX:
                 break
             def _do_bm(r, _m=m_new):
-                return np.array(blend_masked(Image.fromarray(r), Image.fromarray(lama_inpaint_tiled(lama, r, _m)),
+                return np.array(blend_masked(Image.fromarray(r), Image.fromarray(lama_inpaint(lama, r, _m)),
                                              _m, feather=3).convert("RGB"))
             hc_m = cv2.erode(((mask_combined == 0) & (m_new == 0)).astype(np.uint8),
                              np.ones((9, 9), np.uint8)).astype(bool)
@@ -2302,17 +2464,8 @@ def reconstruct_pixels(im: Image.Image, structural_mask: np.ndarray | None = Non
                            error_log, healthy=hc_m)
             if nxt is rgb_out:
                 break
-            already_inpainted |= m_new > 0
             mask_combined = np.maximum(mask_combined, m_new)
             res = Image.fromarray(nxt)
-
-    # FIX9: adaptive refinement over ALREADY-inpainted regions only (pass 2/3
-    # never revisit those pixels; residuals inside them were previously only
-    # reachable by re-running the whole pipeline with a JPEG generation loss).
-    if visual and lama is not None and 'already_inpainted' in locals() and already_inpainted.any():
-        rgb_out = np.array(res.convert("RGB"))
-        rgb_out = refine_residuals(lama, rgb_out, already_inpainted, error_log)
-        res = Image.fromarray(rgb_out)
 
     # FIX5: GFPGAN con soglie più alte per evitare falsi positivi
     from photorepair_extras import restore_faces_selective
@@ -2406,7 +2559,9 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
     rows_per_interval = 1
     params = None
     bad = []
-    
+    detail_damaged = False
+    force = opts.force_repair
+
     if opts.repair_binary:
         try:
             data, transport_notes = undo_transport_damage(data)
@@ -2439,6 +2594,33 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
                                 if rs and rs.get("realigned"):
                                     rs_note += f", end-anchored realign: {rs['realigned']} intervals"
                                 notes.append(f"repaired binary: {binary_recovered:.0%} recovered, {len(bad)} damaged intervals corrected{rs_note}")
+                    elif sof == 0xC2:
+                        clean = strip_fake_markers(data, segs)
+                        if clean != data:
+                            data = clean
+                            segs, _ = jpeg_layout(data)
+                            notes.append("removed false markers inside the scans")
+                        data, dropped = drop_broken_scans(data, segs)
+                        if dropped:
+                            segs, _ = jpeg_layout(data)
+                            notes.append(f"dropped {dropped} unreadable scans (less detail)")
+                        rebuilt = repair_dc_scan(data, segs)
+                        if rebuilt:
+                            data, dc_params, a, b = rebuilt
+                            mcu_grid = 8 * dc_params["vmax"]
+                            structural_mask = mask_from_lost(dc_params["w"], dc_params["h"], dc_params,
+                                                             [(0, dc_params["mcus"], a, b)], 0, dc_params["mx"])
+                            notes.append(f"rebuilt color (DC) scan: {1 - (b - a) / dc_params['mcus']:.1%} recovered")
+                        detail_damaged = bool(jpeg_damaged(data))
+                        if detail_damaged or notes:     # libjpeg reports only its first warning: a dropped scan hides the rest
+                            realigned = repair_ac_scans(data, jpeg_layout(data)[0])
+                            if realigned:
+                                data, kept = realigned
+                                notes.append(f"realigned the detail scans: {kept:.1%} of the detail kept")
+                                detail_damaged = bool(jpeg_damaged(data))
+                        if detail_damaged: notes.append("some scans still damaged: small defects may remain")
+                        # damage found in the scans: do not also guess it from the pixels
+                        force = force and not notes
         except Exception as e:
             details.append(f"binary check failed: {e}")
 
@@ -2457,15 +2639,17 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
     fixed = repair_structure(data, kind, im0, complete0)
     if fixed is None: return done("failed", "no recoverable image data")
     status, payload, image, step_notes = fixed
+    incomplete = status != "ok"
     notes.extend(step_notes)
 
     if status == "ok" and data != original:
         status = "repaired"
         payload = data
         notes.append("repaired binary structure")
+    if detail_damaged and status in ("ok", "repaired"):
+        status, payload = "partial", data
 
     structural_any = structural_mask is not None and structural_mask.any()
-    evidence = structural_any or data != original or status != "ok" or opts.force_repair
 
     # Fix8: a corrupted DC coefficient after a restart marker shifts the whole
     # resynced segment by a constant. Shifted-real segments are corrected;
@@ -2489,9 +2673,9 @@ def process(path: Path, outdir: Path, opts: Options | None = None, report=None) 
 
     if opts.reconstruct and cv2 is not None and image is not None:
         rec = reconstruct_pixels(image, structural_mask, lambda frac, msg: rep(0.3 + 0.6 * frac, msg), 
-                                 force=opts.force_repair, visual=True, ref_path=opts.reference_path,
-                                 mcu_grid=mcu_grid, rows_per_interval=rows_per_interval, evidence=bool(evidence),
-                                 bad=bad, params=params)
+                                 force=force, visual=True, ref_path=opts.reference_path,
+                                 mcu_grid=mcu_grid, rows_per_interval=rows_per_interval,
+                                 incomplete=incomplete, bad=bad, params=params)
         if rec is not None:
             res, share, engine, mask_combined, error_log = rec
             details.extend(error_log)
